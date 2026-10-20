@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# Commit message policy:
+#   1. No em-dash character (U+2014).
+#   2. No Co-authored-by trailers, which are used for bot and AI attribution.
+#   3. Project content is English.
+
+set -euo pipefail
+
+message_file=${1:?commit-msg: missing commit message file}
+em_dash=$'\u2014'
+status=0
+
+if grep -n -- "$em_dash" "$message_file" >/dev/null 2>&1; then
+    printf 'commit-msg: em-dash (U+2014) in the commit message.\n' >&2
+    printf 'Use a colon, comma, parentheses, or a plain hyphen instead.\n' >&2
+    status=1
+fi
+
+if grep -niE '^[[:space:]]*co-authored-by[[:space:]]*:' "$message_file" >/dev/null 2>&1; then
+    printf 'commit-msg: Co-authored-by trailers are not allowed in this repository.\n' >&2
+    printf 'Remove the trailer; do not credit bots or AI assistants as co-authors.\n' >&2
+    status=1
+fi
+
+exit "$status"

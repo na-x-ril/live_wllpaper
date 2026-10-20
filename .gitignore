@@ -1,0 +1,13 @@
+# Rust build output
+/target
+
+# Nix build output and scratch links
+/result
+/result-*
+
+# Local scratch space. Everything outside the documented project layout lives
+# here and is never committed.
+/.void/
+
+# Direnv
+/.direnv/

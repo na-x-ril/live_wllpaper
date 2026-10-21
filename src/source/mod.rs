@@ -7,6 +7,8 @@ pub mod animated;
 pub mod fit;
 pub mod still;
 pub mod video;
+#[cfg(feature = "video-dmabuf")]
+pub mod video_dmabuf;
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -72,6 +74,8 @@ pub enum Source {
     Static(still::Still),
     Animated(animated::Animated),
     Video(video::Video),
+    #[cfg(feature = "video-dmabuf")]
+    DmabufVideo(video_dmabuf::DmabufVideo),
 }
 
 impl Source {
@@ -81,6 +85,16 @@ impl Source {
         }
 
         if video::is_video_path(path) {
+            #[cfg(feature = "video-dmabuf")]
+            if video_options.dmabuf {
+                match video_dmabuf::DmabufVideo::open(path, video_options) {
+                    Ok(source) => return Ok(Self::DmabufVideo(source)),
+                    Err(err) => tracing::debug!(
+                        "video {}: dmabuf decode unavailable: {err:#}",
+                        path.display()
+                    ),
+                }
+            }
             return Ok(Self::Video(video::Video::open(path, video_options)?));
         }
 
@@ -100,7 +114,23 @@ impl Source {
     }
 
     pub fn is_animated(&self) -> bool {
-        matches!(self, Self::Animated(_) | Self::Video(_))
+        match self {
+            Self::Animated(_) | Self::Video(_) => true,
+            #[cfg(feature = "video-dmabuf")]
+            Self::DmabufVideo(_) => true,
+            _ => false,
+        }
+    }
+
+    pub fn is_dmabuf(&self) -> bool {
+        #[cfg(feature = "video-dmabuf")]
+        {
+            matches!(self, Self::DmabufVideo(_))
+        }
+        #[cfg(not(feature = "video-dmabuf"))]
+        {
+            false
+        }
     }
 
     pub fn kind(&self) -> &'static str {
@@ -108,6 +138,8 @@ impl Source {
             Self::Static(_) => "still",
             Self::Animated(_) => "animation",
             Self::Video(_) => "video",
+            #[cfg(feature = "video-dmabuf")]
+            Self::DmabufVideo(_) => "video",
         }
     }
 
@@ -116,6 +148,8 @@ impl Source {
             Self::Static(source) => source.path(),
             Self::Animated(source) => source.path(),
             Self::Video(source) => source.path(),
+            #[cfg(feature = "video-dmabuf")]
+            Self::DmabufVideo(source) => source.path(),
         }
     }
 
@@ -124,6 +158,8 @@ impl Source {
             Self::Static(source) => source.current(),
             Self::Animated(source) => source.current(),
             Self::Video(source) => source.current(),
+            #[cfg(feature = "video-dmabuf")]
+            Self::DmabufVideo(source) => source.current(),
         }
     }
 
@@ -133,6 +169,8 @@ impl Source {
             Self::Static(_) => Duration::ZERO,
             Self::Animated(source) => source.delay(),
             Self::Video(source) => source.delay(),
+            #[cfg(feature = "video-dmabuf")]
+            Self::DmabufVideo(source) => source.delay(),
         }
     }
 
@@ -142,6 +180,8 @@ impl Source {
             Self::Static(_) => Ok(false),
             Self::Animated(source) => source.advance(),
             Self::Video(source) => source.advance(),
+            #[cfg(feature = "video-dmabuf")]
+            Self::DmabufVideo(source) => source.advance(),
         }
     }
 
@@ -150,6 +190,17 @@ impl Source {
             Self::Static(_) => Ok(()),
             Self::Animated(source) => source.rewind(),
             Self::Video(source) => source.rewind(),
+            #[cfg(feature = "video-dmabuf")]
+            Self::DmabufVideo(source) => source.rewind(),
+        }
+    }
+
+    /// Take the dmabuf frame produced by the last `advance`, if any.
+    #[cfg(feature = "video-dmabuf")]
+    pub fn take_dmabuf_frame(&mut self) -> Option<video_dmabuf::DmabufFrame> {
+        match self {
+            Self::DmabufVideo(source) => source.take_frame(),
+            _ => None,
         }
     }
 }

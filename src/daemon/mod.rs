@@ -262,6 +262,9 @@ struct PendingSpec {
 
 struct Wallpaper {
     source: Source,
+    /// The resolved spec of the running source. It is kept so the daemon can
+    /// restart the same wallpaper on the `ffmpeg` fallback path.
+    spec: WallpaperSpec,
     fit: Fit,
     once: bool,
     playing: bool,
@@ -615,18 +618,39 @@ impl App {
         transition: Transition,
         initial: bool,
     ) -> Result<()> {
-        let source = Source::open(
-            &spec.source,
-            VideoOptions {
-                max_width: self.video_max_width,
-                max_height: self.video_max_height,
-                fps: spec.fps,
-                once: spec.once,
-                threads: self.video_threads,
-                hwaccel: self.video_hwaccel,
-            },
-        )?;
+        self.apply_spec_with_dmabuf(id, spec, transition, initial, true)
+    }
+
+    /// Apply a wallpaper to one output.
+    ///
+    /// `allow_dmabuf` is false when the daemon restarts a wallpaper on the
+    /// `ffmpeg` command line after the dmabuf helper failed. The helper is
+    /// only offered when the GPU can import dmabufs in the first place.
+    fn apply_spec_with_dmabuf(
+        &mut self,
+        id: u64,
+        spec: WallpaperSpec,
+        transition: Transition,
+        initial: bool,
+        allow_dmabuf: bool,
+    ) -> Result<()> {
         let gpu = self.gpu.as_ref().context("GPU is not ready")?;
+        let dmabuf = allow_dmabuf && gpu.dmabuf_supported();
+        let max_width = self.video_max_width;
+        let max_height = self.video_max_height;
+        let threads = self.video_threads;
+        let hwaccel = self.video_hwaccel;
+        let options = |dmabuf: bool| VideoOptions {
+            max_width,
+            max_height,
+            fps: spec.fps,
+            once: spec.once,
+            threads,
+            hwaccel,
+            dmabuf,
+        };
+        let mut source = Source::open(&spec.source, options(dmabuf))?;
+        let dmabuf_source = source.is_dmabuf();
 
         let Some(entry) = self.outputs.get_mut(&id) else {
             bail!("unknown output");
@@ -635,17 +659,33 @@ impl App {
             entry.pending = Some(PendingSpec { spec, transition });
             return Ok(());
         };
+        let fallback_spec = spec.clone();
 
-        let fade = !initial && transition == Transition::Fade && self.fade_ms > 0;
+        // A dmabuf source cannot be crossfaded: the incoming image would have
+        // to be a second imported surface, and the fade would keep the first
+        // one alive for the whole transition.
+        let fade = !dmabuf_source && !initial && transition == Transition::Fade && self.fade_ms > 0;
         tracing::debug!(
-            "apply {} to output {id} (fade={fade}, fps={})",
+            "apply {} to output {id} (fade={fade}, fps={}, dmabuf={dmabuf_source})",
             spec.source.display(),
             spec.fps
         );
         if fade {
             surface.set_next(gpu, source.current(), spec.fit);
         } else {
-            surface.set_current(gpu, source.current(), spec.fit);
+            if let Err(err) = apply_source_frame(&mut source, surface, gpu, spec.fit) {
+                if !dmabuf_source {
+                    return Err(err);
+                }
+                // The helper produced a frame the GPU could not import. Fall
+                // back to the command line decoder, which uploads plain pixels.
+                tracing::warn!(
+                    "dmabuf import failed for {}: {err:#}; using the ffmpeg path",
+                    spec.source.display()
+                );
+                source = Source::open(&spec.source, options(false))?;
+                apply_source_frame(&mut source, surface, gpu, spec.fit)?;
+            }
             surface.set_next(gpu, source.current(), spec.fit);
         }
 
@@ -653,6 +693,7 @@ impl App {
         let delay = source.delay().max(min_delay);
         entry.wallpaper = Some(Wallpaper {
             source,
+            spec: fallback_spec,
             fit: spec.fit,
             once: spec.once,
             playing: true,
@@ -704,6 +745,9 @@ impl App {
         let now = Instant::now();
         let mut draw = false;
         let mut mix = 0.0f32;
+        // Set when the dmabuf helper fails and the wallpaper has to be
+        // restarted on the `ffmpeg` command line.
+        let mut fallback: Option<WallpaperSpec> = None;
 
         if let (Some(surface), Some(wallpaper)) = (entry.gpu.as_mut(), entry.wallpaper.as_mut()) {
             if let Some(fade) = &wallpaper.transition {
@@ -726,9 +770,19 @@ impl App {
                 match wallpaper.source.advance() {
                     Ok(true) => {
                         let fit = wallpaper.fit;
-                        surface.set_current(gpu, wallpaper.source.current(), fit);
-                        wallpaper.schedule_next(now);
-                        draw = true;
+                        match apply_source_frame(&mut wallpaper.source, surface, gpu, fit) {
+                            Ok(()) => {
+                                wallpaper.schedule_next(now);
+                                draw = true;
+                            }
+                            Err(err) => {
+                                tracing::warn!("cannot present frame on output {id}: {err:#}");
+                                wallpaper.playing = false;
+                                if wallpaper.source.is_dmabuf() {
+                                    fallback = Some(wallpaper.spec.clone());
+                                }
+                            }
+                        }
                     }
                     Ok(false) => {
                         if wallpaper.once {
@@ -736,16 +790,32 @@ impl App {
                         } else if let Err(err) = wallpaper.source.rewind() {
                             tracing::warn!("cannot loop animation: {err:#}");
                             wallpaper.playing = false;
+                            if wallpaper.source.is_dmabuf() {
+                                fallback = Some(wallpaper.spec.clone());
+                            }
                         } else {
                             let fit = wallpaper.fit;
-                            surface.set_current(gpu, wallpaper.source.current(), fit);
-                            wallpaper.next_at = now + wallpaper.frame_delay;
-                            draw = true;
+                            match apply_source_frame(&mut wallpaper.source, surface, gpu, fit) {
+                                Ok(()) => {
+                                    wallpaper.next_at = now + wallpaper.frame_delay;
+                                    draw = true;
+                                }
+                                Err(err) => {
+                                    tracing::warn!("cannot present frame on output {id}: {err:#}");
+                                    wallpaper.playing = false;
+                                    if wallpaper.source.is_dmabuf() {
+                                        fallback = Some(wallpaper.spec.clone());
+                                    }
+                                }
+                            }
                         }
                     }
                     Err(err) => {
                         tracing::warn!("animation stopped: {err:#}");
                         wallpaper.playing = false;
+                        if wallpaper.source.is_dmabuf() {
+                            fallback = Some(wallpaper.spec.clone());
+                        }
                     }
                 }
             }
@@ -778,6 +848,17 @@ impl App {
                         tracing::debug!("output {id}: deferring redraws until the next frame");
                     }
                 }
+            }
+        }
+
+        if let Some(spec) = fallback {
+            tracing::warn!(
+                "dmabuf video failed on output {id}; falling back to the ffmpeg path for {}",
+                spec.source.display()
+            );
+            if let Err(err) = self.apply_spec_with_dmabuf(id, spec, Transition::None, false, false)
+            {
+                tracing::error!("cannot fall back to the ffmpeg path on output {id}: {err:#}");
             }
         }
     }
@@ -1295,6 +1376,25 @@ impl App {
         }
         self.schedule_animation();
     }
+}
+
+/// Present the frame the source produced in its last `advance`.
+///
+/// A dmabuf source hands over an imported surface instead of CPU pixels, so
+/// the frame is installed directly in the render slot. Every other source
+/// uploads its current frame as before.
+fn apply_source_frame(
+    source: &mut Source,
+    surface: &mut OutputSurface,
+    gpu: &Gpu,
+    fit: Fit,
+) -> Result<()> {
+    #[cfg(feature = "video-dmabuf")]
+    if let Some(frame) = source.take_dmabuf_frame() {
+        return surface.set_current_dmabuf(gpu, frame, fit);
+    }
+    surface.set_current(gpu, source.current(), fit);
+    Ok(())
 }
 
 /// Replace the registered animation timer with one for the earliest deadline.

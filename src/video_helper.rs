@@ -1,15 +1,20 @@
 //! VA-API decode helper for the zero-copy dmabuf path.
 //!
 //! This binary is built only with the `video-dmabuf` feature. It decodes a
-//! video through VA-API and exports each surface as a DRM PRIME dmabuf. The
-//! current probe prints the exported layout; the daemon will later receive the
-//! fds over a Unix socket.
+//! video through VA-API and exports each surface as a DRM PRIME dmabuf.
+//!
+//! Two modes exist. Without `--socket` the helper probes a file and prints
+//! the exported layout. With `--socket` it serves frames to the daemon over a
+//! Unix socket: one JSON metadata message plus the dmabuf object descriptors
+//! per frame, sent as `SCM_RIGHTS` ancillary data.
 //!
 //! The helper is intentionally separate from the daemon so a decoder bug or a
 //! driver crash cannot take the compositor down. The fallback path in
 //! `src/source/video.rs` keeps using the `ffmpeg` command line.
 
+use std::collections::{HashMap, VecDeque};
 use std::ffi::{CStr, CString, c_char, c_int};
+use std::os::fd::{AsRawFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -17,8 +22,16 @@ use anyhow::{Context, Result, bail};
 use clap::Parser;
 use ffmpeg_sys_next as ffi;
 
+#[path = "video_protocol.rs"]
+mod protocol;
+
 const VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2: u32 = 0x4000_0000;
 const VA_STATUS_SUCCESS: c_int = 0;
+
+/// Upper bound on frames taken from the decoder in one call. The daemon
+/// consumes one frame at a time, so this only matters when a packet produces
+/// several frames at once.
+const MAX_DRAIN: usize = 4;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -37,13 +50,22 @@ struct Args {
     /// DRM render node for VA-API, for example /dev/dri/renderD128.
     #[arg(long)]
     device: Option<String>,
+    /// Serve frames to the daemon over this Unix socket instead of probing.
+    #[arg(long)]
+    socket: Option<PathBuf>,
+    /// Stop at the end of the stream instead of looping.
+    #[arg(long)]
+    once: bool,
 }
 
 fn main() -> Result<()> {
     let args = Args::parse();
     // Keep FFmpeg's own probe output out of the helper's stdout contract.
     unsafe { ffi::av_log_set_level(ffi::AV_LOG_ERROR) };
-    probe(&args)
+    match &args.socket {
+        Some(socket) => serve(&args, socket),
+        None => probe(&args),
+    }
 }
 
 fn probe(args: &Args) -> Result<()> {
@@ -56,65 +78,14 @@ fn probe(args: &Args) -> Result<()> {
 
     let mut seen = 0u32;
     let mut exported = 0u32;
-    let mut limit_reached = false;
 
-    'read: loop {
-        let ret = unsafe { ffi::av_read_frame(decoder.format, decoder.packet) };
-        if ret == ffi::AVERROR_EOF {
+    while args.frames == 0 || exported < args.frames {
+        let Some(decoded) = decoder.next_frame(true)? else {
             break;
-        }
-        if ret < 0 {
-            bail!("cannot read packet: {}", ffmpeg_error(ret));
-        }
-
-        if unsafe { (*decoder.packet).stream_index } != decoder.stream_index {
-            unsafe { ffi::av_packet_unref(decoder.packet) };
-            continue;
-        }
-
-        let mut send = unsafe { ffi::avcodec_send_packet(decoder.codec, decoder.packet) };
-        if send == ffi::AVERROR(libc::EAGAIN) {
-            // The decoder wants its pending output drained before accepting
-            // another packet. The packet is retried after the drain.
-            if receive_frames(
-                &mut decoder,
-                &mut seen,
-                &mut exported,
-                args.frames,
-                args.quiet,
-            )? {
-                limit_reached = true;
-                break 'read;
-            }
-            send = unsafe { ffi::avcodec_send_packet(decoder.codec, decoder.packet) };
-        }
-        unsafe { ffi::av_packet_unref(decoder.packet) };
-        check(send, "cannot send packet")?;
-
-        if receive_frames(
-            &mut decoder,
-            &mut seen,
-            &mut exported,
-            args.frames,
-            args.quiet,
-        )? {
-            limit_reached = true;
-            break 'read;
-        }
-    }
-
-    if !limit_reached {
-        let send = unsafe { ffi::avcodec_send_packet(decoder.codec, std::ptr::null()) };
-        if send != ffi::AVERROR_EOF {
-            check(send, "cannot flush decoder")?;
-            receive_frames(
-                &mut decoder,
-                &mut seen,
-                &mut exported,
-                args.frames,
-                args.quiet,
-            )?;
-        }
+        };
+        export_frame(&decoder, &decoded, seen, args.quiet)?;
+        seen += 1;
+        exported += 1;
     }
 
     let elapsed = started.elapsed();
@@ -131,74 +102,127 @@ fn probe(args: &Args) -> Result<()> {
     Ok(())
 }
 
-/// Receive all currently available frames. Returns true when the export limit
-/// was reached.
-fn receive_frames(
-    decoder: &mut Decoder,
-    seen: &mut u32,
-    exported: &mut u32,
-    limit: u32,
-    quiet: bool,
-) -> Result<bool> {
+/// Serve decoded frames to the daemon until it disconnects.
+///
+/// The helper owns the decoded frames. A frame stays alive until the daemon
+/// reports that the GPU is done with it, because the VA-API surface must not
+/// be recycled while the compositor still samples it.
+fn serve(args: &Args, socket_path: &Path) -> Result<()> {
+    let socket = protocol::connect(socket_path)?;
+    let fd = socket.as_raw_fd();
+
+    let mut decoder = match Decoder::open(&args.path, args.device.as_deref()) {
+        Ok(decoder) => decoder,
+        Err(err) => {
+            let _ = protocol::send_message(
+                fd,
+                &protocol::Reply::Error {
+                    message: format!("{err:#}"),
+                },
+                &[],
+            );
+            return Err(err);
+        }
+    };
+
+    protocol::send_message(
+        fd,
+        &protocol::Reply::Ready {
+            width: decoder.width,
+            height: decoder.height,
+        },
+        &[],
+    )?;
+
+    let mut held: HashMap<u64, DecodedFrame> = HashMap::new();
+    let mut next_id: u64 = 1;
+
     loop {
-        let ret = unsafe { ffi::avcodec_receive_frame(decoder.codec, decoder.frame) };
-        if ret == ffi::AVERROR(libc::EAGAIN) || ret == ffi::AVERROR_EOF {
-            return Ok(false);
+        let (command, extra) = protocol::recv_message::<protocol::Command>(fd)?;
+        if !extra.is_empty() {
+            bail!("command carried unexpected file descriptors");
         }
-        check(ret, "cannot receive frame")?;
 
-        export_frame(decoder, *seen, quiet)?;
-        *seen += 1;
-        *exported += 1;
-        unsafe { ffi::av_frame_unref(decoder.frame) };
+        match command {
+            protocol::Command::Next => {
+                if held.len() >= protocol::MAX_IN_FLIGHT {
+                    let message = format!("too many unreleased frames ({})", held.len());
+                    let _ = protocol::send_message(
+                        fd,
+                        &protocol::Reply::Error {
+                            message: message.clone(),
+                        },
+                        &[],
+                    );
+                    bail!("{message}");
+                }
 
-        if limit != 0 && *exported >= limit {
-            return Ok(true);
+                let Some(decoded) = decoder.next_frame(args.once)? else {
+                    protocol::send_message(fd, &protocol::Reply::End, &[])?;
+                    continue;
+                };
+
+                let id = next_id;
+                next_id += 1;
+
+                let descriptor = match export_surface(&decoder, &decoded, id) {
+                    Ok(descriptor) => descriptor,
+                    Err(err) => {
+                        let _ = protocol::send_message(
+                            fd,
+                            &protocol::Reply::Error {
+                                message: format!("{err:#}"),
+                            },
+                            &[],
+                        );
+                        return Err(err);
+                    }
+                };
+
+                let fds = descriptor_fds(&descriptor);
+                let meta = descriptor_meta(&descriptor, &decoded, id);
+                let sent = protocol::send_message(fd, &protocol::Reply::Frame(meta), &fds);
+                close_fds(&fds);
+                sent?;
+                held.insert(id, decoded);
+            }
+            protocol::Command::Release { id } => {
+                // Dropping the frame returns the surface to the VAAPI pool.
+                drop(held.remove(&id));
+            }
+            protocol::Command::Rewind => decoder.rewind()?,
+            protocol::Command::Quit => break,
         }
+    }
+
+    // The frames are released before the decoder, so the hardware frame pool
+    // outlives every frame that references it.
+    drop(held);
+    Ok(())
+}
+
+/// A decoded frame that the helper owns.
+///
+/// The clone keeps a reference to the hardware frame, so the VA-API surface
+/// is not recycled while the compositor samples the imported dmabuf.
+struct DecodedFrame {
+    frame: *mut ffi::AVFrame,
+    surface: ffi::VASurfaceID,
+    width: u32,
+    height: u32,
+}
+
+impl Drop for DecodedFrame {
+    fn drop(&mut self) {
+        // SAFETY: the pointer comes from `av_frame_clone` and is only freed
+        // once. `av_frame_free` clears it, so a second call is a no-op.
+        unsafe { ffi::av_frame_free(&mut self.frame) };
     }
 }
 
-/// Export the VA-API surface behind `frame` and print its DRM layout.
-fn export_frame(decoder: &Decoder, index: u32, quiet: bool) -> Result<()> {
-    let format = unsafe { (*decoder.frame).format };
-    if format != ffi::AVPixelFormat::AV_PIX_FMT_VAAPI as c_int {
-        bail!("frame {index}: decoder returned pixel format {format}, expected VA-API");
-    }
-
-    let hw_device = unsafe { (*decoder.codec).hw_device_ctx };
-    if hw_device.is_null() {
-        bail!("frame {index}: decoder has no hardware device context");
-    }
-    let device = unsafe { (*hw_device).data as *mut ffi::AVHWDeviceContext };
-    if device.is_null() {
-        bail!("frame {index}: hardware device context is empty");
-    }
-    let vaapi = unsafe { (*device).hwctx as *mut ffi::AVVAAPIDeviceContext };
-    if vaapi.is_null() {
-        bail!("frame {index}: VA-API device context is empty");
-    }
-    let display = unsafe { (*vaapi).display };
-    let surface = unsafe { (*decoder.frame).data[3] as usize as ffi::VASurfaceID };
-    if surface == 0 {
-        bail!("frame {index}: VA-API surface id is zero");
-    }
-
-    let mut descriptor: VaDrmPrimeSurfaceDescriptor = unsafe { std::mem::zeroed() };
-    let status = unsafe {
-        vaExportSurfaceHandle(
-            display,
-            surface,
-            VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2,
-            0,
-            &mut descriptor,
-        )
-    };
-    if status != VA_STATUS_SUCCESS {
-        bail!(
-            "frame {index}: vaExportSurfaceHandle failed: {}",
-            va_error(status)
-        );
-    }
+/// Export the VA-API surface behind `decoded` and print its DRM layout.
+fn export_frame(decoder: &Decoder, decoded: &DecodedFrame, index: u32, quiet: bool) -> Result<()> {
+    let descriptor = export_surface(decoder, decoded, u64::from(index))?;
 
     let object_count = (descriptor.num_objects as usize).min(descriptor.objects.len());
     let layer_count = (descriptor.num_layers as usize).min(descriptor.layers.len());
@@ -235,15 +259,124 @@ fn export_frame(decoder: &Decoder, index: u32, quiet: bool) -> Result<()> {
         }
     }
 
-    // The daemon path will send these fds over SCM_RIGHTS. The probe closes
-    // them after printing the layout.
-    for object in descriptor.objects[..object_count].iter() {
-        if object.fd >= 0 {
-            unsafe { libc::close(object.fd) };
-        }
+    close_fds(&descriptor_fds(&descriptor));
+    Ok(())
+}
+
+/// Export the surface of a decoded frame as a DRM PRIME descriptor.
+fn export_surface(
+    decoder: &Decoder,
+    decoded: &DecodedFrame,
+    index: u64,
+) -> Result<VaDrmPrimeSurfaceDescriptor> {
+    let display = va_display(decoder)?;
+    if decoded.surface == 0 {
+        bail!("frame {index}: VA-API surface id is zero");
     }
 
-    Ok(())
+    let mut descriptor: VaDrmPrimeSurfaceDescriptor = unsafe { std::mem::zeroed() };
+    let status = unsafe {
+        vaExportSurfaceHandle(
+            display,
+            decoded.surface,
+            VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2,
+            0,
+            &mut descriptor,
+        )
+    };
+    if status != VA_STATUS_SUCCESS {
+        bail!(
+            "frame {index}: vaExportSurfaceHandle failed: {}",
+            va_error(status)
+        );
+    }
+    if descriptor.num_objects == 0 {
+        bail!("frame {index}: the exported surface has no objects");
+    }
+    Ok(descriptor)
+}
+
+/// The VA-API display of the decoder's hardware device.
+fn va_display(decoder: &Decoder) -> Result<ffi::VADisplay> {
+    let hw_device = unsafe { (*decoder.codec).hw_device_ctx };
+    if hw_device.is_null() {
+        bail!("decoder has no hardware device context");
+    }
+    let device = unsafe { (*hw_device).data as *mut ffi::AVHWDeviceContext };
+    if device.is_null() {
+        bail!("hardware device context is empty");
+    }
+    let vaapi = unsafe { (*device).hwctx as *mut ffi::AVVAAPIDeviceContext };
+    if vaapi.is_null() {
+        bail!("VA-API device context is empty");
+    }
+    let display = unsafe { (*vaapi).display };
+    if display.is_null() {
+        bail!("VA-API display is empty");
+    }
+    Ok(display)
+}
+
+/// The dmabuf descriptors of an exported surface, in object order.
+fn descriptor_fds(descriptor: &VaDrmPrimeSurfaceDescriptor) -> Vec<RawFd> {
+    let count = (descriptor.num_objects as usize).min(descriptor.objects.len());
+    descriptor.objects[..count]
+        .iter()
+        .filter(|object| object.fd >= 0)
+        .map(|object| object.fd)
+        .collect()
+}
+
+/// Close exported descriptors. The receiver keeps its own copies.
+fn close_fds(fds: &[RawFd]) {
+    for fd in fds {
+        unsafe { libc::close(*fd) };
+    }
+}
+
+/// Describe an exported surface for the wire protocol.
+fn descriptor_meta(
+    descriptor: &VaDrmPrimeSurfaceDescriptor,
+    decoded: &DecodedFrame,
+    id: u64,
+) -> protocol::FrameMeta {
+    let object_count = (descriptor.num_objects as usize).min(descriptor.objects.len());
+    let layer_count = (descriptor.num_layers as usize).min(descriptor.layers.len());
+
+    let objects = descriptor.objects[..object_count]
+        .iter()
+        .map(|object| protocol::ObjectMeta {
+            size: object.size,
+            modifier: object.drm_format_modifier,
+        })
+        .collect();
+
+    let layers = descriptor.layers[..layer_count]
+        .iter()
+        .map(|layer| {
+            let plane_count = (layer.num_planes as usize).min(layer.offset.len());
+            protocol::LayerMeta {
+                format: layer.drm_format,
+                planes: (0..plane_count)
+                    .map(|plane| protocol::PlaneMeta {
+                        object: layer.object_index[plane],
+                        offset: layer.offset[plane],
+                        pitch: layer.pitch[plane],
+                    })
+                    .collect(),
+            }
+        })
+        .collect();
+
+    protocol::FrameMeta {
+        id,
+        width: decoded.width,
+        height: decoded.height,
+        surface_width: descriptor.width,
+        surface_height: descriptor.height,
+        objects,
+        layers,
+    }
 }
 
 struct Decoder {
@@ -255,6 +388,14 @@ struct Decoder {
     stream_index: c_int,
     width: u32,
     height: u32,
+    /// Frames that were decoded but not handed out yet.
+    decoded: VecDeque<DecodedFrame>,
+    /// The pending packet was read but not accepted by the decoder yet.
+    packet_ready: bool,
+    /// The demuxer reached the end of the stream.
+    eof: bool,
+    /// The decoder was flushed with a null packet.
+    flushed: bool,
 }
 
 impl Decoder {
@@ -286,6 +427,10 @@ impl Decoder {
             stream_index: -1,
             width: 0,
             height: 0,
+            decoded: VecDeque::new(),
+            packet_ready: false,
+            eof: false,
+            flushed: false,
         };
 
         let ret = unsafe { ffi::avformat_find_stream_info(decoder.format, std::ptr::null_mut()) };
@@ -370,10 +515,147 @@ impl Decoder {
 
         Ok(decoder)
     }
+
+    /// Decode the next frame.
+    ///
+    /// Returns `None` at the end of the stream when `once` is set. Otherwise
+    /// the decoder seeks back to the start and continues, so the daemon can
+    /// keep a wallpaper looping without restarting the helper.
+    fn next_frame(&mut self, once: bool) -> Result<Option<DecodedFrame>> {
+        loop {
+            if let Some(frame) = self.decoded.pop_front() {
+                return Ok(Some(frame));
+            }
+
+            if self.eof {
+                if once {
+                    return Ok(None);
+                }
+                self.rewind()?;
+                continue;
+            }
+
+            if !self.packet_ready {
+                let ret = unsafe { ffi::av_read_frame(self.format, self.packet) };
+                if ret == ffi::AVERROR_EOF {
+                    self.eof = true;
+                    if !self.flushed {
+                        self.flushed = true;
+                        let send =
+                            unsafe { ffi::avcodec_send_packet(self.codec, std::ptr::null()) };
+                        if send != ffi::AVERROR_EOF {
+                            check(send, "cannot flush decoder")?;
+                        }
+                    }
+                    self.drain()?;
+                    continue;
+                }
+                check(ret, "cannot read packet")?;
+
+                if unsafe { (*self.packet).stream_index } != self.stream_index {
+                    unsafe { ffi::av_packet_unref(self.packet) };
+                    continue;
+                }
+                self.packet_ready = true;
+            }
+
+            let send = unsafe { ffi::avcodec_send_packet(self.codec, self.packet) };
+            if send == ffi::AVERROR(libc::EAGAIN) {
+                // The decoder wants its output drained before it accepts
+                // another packet. The packet is retried after the drain.
+                self.drain()?;
+                if self.decoded.is_empty() {
+                    bail!("the decoder is stuck");
+                }
+                continue;
+            }
+            unsafe { ffi::av_packet_unref(self.packet) };
+            self.packet_ready = false;
+            check(send, "cannot send packet")?;
+
+            self.drain()?;
+        }
+    }
+
+    /// Take every frame the decoder has ready.
+    fn drain(&mut self) -> Result<()> {
+        while self.decoded.len() < MAX_DRAIN {
+            let ret = unsafe { ffi::avcodec_receive_frame(self.codec, self.frame) };
+            if ret == ffi::AVERROR(libc::EAGAIN) || ret == ffi::AVERROR_EOF {
+                return Ok(());
+            }
+            check(ret, "cannot receive frame")?;
+
+            let format = unsafe { (*self.frame).format };
+            if format != ffi::AVPixelFormat::AV_PIX_FMT_VAAPI as c_int {
+                bail!("decoder returned pixel format {format}, expected VA-API");
+            }
+            let surface = unsafe { (*self.frame).data[3] as usize as ffi::VASurfaceID };
+            let width = unsafe { (*self.frame).width }.max(0) as u32;
+            let height = unsafe { (*self.frame).height }.max(0) as u32;
+
+            let clone = unsafe { ffi::av_frame_clone(self.frame) };
+            if clone.is_null() {
+                bail!("cannot clone the decoded frame");
+            }
+            unsafe { ffi::av_frame_unref(self.frame) };
+
+            self.decoded.push_back(DecodedFrame {
+                frame: clone,
+                surface,
+                width,
+                height,
+            });
+        }
+        Ok(())
+    }
+
+    /// Seek back to the start of the stream and reset the decoder.
+    fn rewind(&mut self) -> Result<()> {
+        self.decoded.clear();
+        if self.packet_ready {
+            unsafe { ffi::av_packet_unref(self.packet) };
+            self.packet_ready = false;
+        }
+
+        let stream = unsafe { *(*self.format).streams.add(self.stream_index as usize) };
+        let start = unsafe { (*stream).start_time };
+        let target = if start == i64::MIN { 0 } else { start.max(0) };
+
+        let ret = unsafe {
+            ffi::avformat_seek_file(
+                self.format,
+                self.stream_index,
+                i64::MIN,
+                target,
+                i64::MAX,
+                0,
+            )
+        };
+        if ret < 0 {
+            let ret = unsafe {
+                ffi::av_seek_frame(
+                    self.format,
+                    self.stream_index,
+                    target,
+                    ffi::AVSEEK_FLAG_BACKWARD,
+                )
+            };
+            check(ret, "cannot seek back to the start")?;
+        }
+
+        unsafe { ffi::avcodec_flush_buffers(self.codec) };
+        self.eof = false;
+        self.flushed = false;
+        Ok(())
+    }
 }
 
 impl Drop for Decoder {
     fn drop(&mut self) {
+        // The queued frames reference the decoder's hardware frame pool, so
+        // they go first.
+        self.decoded.clear();
         unsafe {
             if !self.frame.is_null() {
                 ffi::av_frame_free(&mut self.frame);

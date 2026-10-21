@@ -10,6 +10,8 @@ mod ipc;
 mod render;
 mod source;
 mod util;
+#[cfg(feature = "video-dmabuf")]
+mod video_protocol;
 mod wayland;
 
 use std::process::ExitCode;

@@ -46,6 +46,10 @@ pub struct VideoOptions {
     /// Decoder thread count. More threads decode faster but use more memory.
     pub threads: u32,
     pub hwaccel: HwAccel,
+    /// Try the zero-copy dmabuf helper before the `ffmpeg` command line.
+    /// Ignored unless the `video-dmabuf` feature is compiled in.
+    #[cfg_attr(not(feature = "video-dmabuf"), allow(dead_code))]
+    pub dmabuf: bool,
 }
 
 impl Default for VideoOptions {
@@ -57,6 +61,7 @@ impl Default for VideoOptions {
             once: false,
             threads: 2,
             hwaccel: HwAccel::Auto,
+            dmabuf: false,
         }
     }
 }
@@ -263,13 +268,21 @@ impl Drop for Video {
     }
 }
 
-struct Probe {
-    width: u32,
-    height: u32,
-    fps: f32,
+pub(super) struct Probe {
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) fps: f32,
+    /// The stream reports one rate for both `avg_frame_rate` and
+    /// `r_frame_rate`. The dmabuf helper decodes frames in order without
+    /// resampling timestamps, so variable rate sources stay on the CLI path.
+    #[cfg_attr(not(feature = "video-dmabuf"), allow(dead_code))]
+    pub(super) constant_rate: bool,
+    /// Container rotation in degrees. The helper does not rotate pixels.
+    #[cfg_attr(not(feature = "video-dmabuf"), allow(dead_code))]
+    pub(super) rotation: i64,
 }
 
-fn probe(path: &Path) -> Result<Probe> {
+pub(super) fn probe(path: &Path) -> Result<Probe> {
     let output = Command::new("ffprobe")
         .args([
             "-v",
@@ -308,13 +321,24 @@ fn parse_probe(json: &str) -> Result<Probe> {
         bail!("video has no usable dimensions");
     }
 
-    let rate = stream
+    let average = stream
         .get("avg_frame_rate")
         .and_then(Value::as_str)
         .filter(|rate| *rate != "0/0")
-        .or_else(|| stream.get("r_frame_rate").and_then(Value::as_str))
-        .unwrap_or("30/1");
-    let fps = parse_rate(rate).unwrap_or(30.0).clamp(1.0, 240.0);
+        .and_then(parse_rate);
+    let real = stream
+        .get("r_frame_rate")
+        .and_then(Value::as_str)
+        .filter(|rate| *rate != "0/0")
+        .and_then(parse_rate);
+    let fps = average.or(real).unwrap_or(30.0).clamp(1.0, 240.0);
+    // A 23.976 stream is often reported as 24000/1001 average and 24/1 real.
+    // Treat a one percent difference as the same constant rate; a genuinely
+    // variable stream reports a much larger gap between its average and peak.
+    let constant_rate = match (average, real) {
+        (Some(average), Some(real)) => (average - real).abs() <= (real * 0.01).max(0.05),
+        _ => true,
+    };
 
     let rotation = stream_rotation(stream).unwrap_or(0);
     let (width, height) = if rotation.rem_euclid(180) == 90 {
@@ -323,7 +347,13 @@ fn parse_probe(json: &str) -> Result<Probe> {
         (width, height)
     };
 
-    Ok(Probe { width, height, fps })
+    Ok(Probe {
+        width,
+        height,
+        fps,
+        constant_rate,
+        rotation,
+    })
 }
 
 fn stream_rotation(stream: &Value) -> Option<i64> {
@@ -406,7 +436,7 @@ fn filter_chain(backend: Backend, width: u32, height: u32, fps: u32) -> String {
 const MAX_DECODE_FPS: u32 = 100;
 
 /// Return the frame rate to decode at plus the matching delay.
-fn decode_rate(source: f32, cap: u32) -> (u32, Duration) {
+pub(super) fn decode_rate(source: f32, cap: u32) -> (u32, Duration) {
     let source = source.clamp(1.0, MAX_DECODE_FPS as f32);
     let cap = cap.clamp(1, MAX_DECODE_FPS);
     let fps = if (cap as f32) < source {
@@ -438,6 +468,26 @@ mod tests {
         .unwrap();
         assert_eq!((probe.width, probe.height), (3840, 2160));
         assert!((probe.fps - 29.97).abs() < 0.01);
+        assert!(probe.constant_rate);
+        assert_eq!(probe.rotation, 0);
+    }
+
+    #[test]
+    fn detects_a_variable_frame_rate() {
+        let probe = parse_probe(
+            r#"{"streams":[{"width":1920,"height":1080,"avg_frame_rate":"24/1","r_frame_rate":"30/1"}]}"#,
+        )
+        .unwrap();
+        assert!(!probe.constant_rate);
+    }
+
+    #[test]
+    fn treats_a_rounding_difference_as_constant() {
+        let probe = parse_probe(
+            r#"{"streams":[{"width":1920,"height":1080,"avg_frame_rate":"24000/1001","r_frame_rate":"24/1"}]}"#,
+        )
+        .unwrap();
+        assert!(probe.constant_rate);
     }
 
     #[test]
@@ -446,6 +496,7 @@ mod tests {
             parse_probe(r#"{"streams":[{"width":1920,"height":1080,"tags":{"rotate":"90"}}]}"#)
                 .unwrap();
         assert_eq!((probe.width, probe.height), (1080, 1920));
+        assert_eq!(probe.rotation, 90);
     }
 
     #[test]

@@ -6,6 +6,8 @@
 use std::ffi::c_void;
 use std::ptr::NonNull;
 
+#[cfg(feature = "video-dmabuf")]
+use anyhow::anyhow;
 use anyhow::{Context, Result, bail};
 use bytemuck::{Pod, Zeroable};
 use wayland_client::Connection;
@@ -18,7 +20,11 @@ use wgpu::rwh::{
 
 use crate::cli::Fit;
 use crate::source::fit;
+#[cfg(feature = "video-dmabuf")]
+use crate::source::video_dmabuf::DmabufFrame;
 use crate::source::{FrameData, PixelFormat};
+#[cfg(feature = "video-dmabuf")]
+use crate::video_protocol::{FOURCC_GR88, FOURCC_R8};
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -114,6 +120,7 @@ pub struct Gpu {
     sampler: wgpu::Sampler,
     sampler_clamp: wgpu::Sampler,
     adapter_name: String,
+    dmabuf: bool,
 }
 
 impl Gpu {
@@ -149,9 +156,29 @@ impl Gpu {
             info.device_type
         );
 
+        // The dmabuf backend needs the Vulkan external-memory feature. GLES and
+        // adapters without the extension keep the CPU upload path.
+        let dmabuf = cfg!(feature = "video-dmabuf")
+            && info.backend == wgpu::Backend::Vulkan
+            && adapter
+                .features()
+                .contains(wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF);
+        if cfg!(feature = "video-dmabuf") && !dmabuf {
+            tracing::debug!(
+                "dmabuf import unavailable on {} ({:?})",
+                info.name,
+                info.backend
+            );
+        }
+        let required_features = if dmabuf {
+            wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF
+        } else {
+            wgpu::Features::empty()
+        };
+
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("lwp"),
-            required_features: wgpu::Features::empty(),
+            required_features,
             required_limits: wgpu::Limits::default(),
             experimental_features: wgpu::ExperimentalFeatures::disabled(),
             memory_hints: wgpu::MemoryHints::Performance,
@@ -272,7 +299,12 @@ impl Gpu {
             sampler,
             sampler_clamp,
             adapter_name: format!("{} ({:?})", info.name, info.backend),
+            dmabuf,
         })
+    }
+
+    pub fn dmabuf_supported(&self) -> bool {
+        self.dmabuf
     }
 
     fn create_pipeline(&self, format: wgpu::TextureFormat) -> wgpu::RenderPipeline {
@@ -427,6 +459,10 @@ impl Gpu {
             format_b: PixelFormat::Rgba,
             fit_a: Fit::Fill,
             fit_b: Fit::Fill,
+            #[cfg(feature = "video-dmabuf")]
+            dmabuf_a: None,
+            #[cfg(feature = "video-dmabuf")]
+            dmabuf_b: None,
             params,
             bind_group,
         })
@@ -453,6 +489,132 @@ impl Gpu {
             view_formats: &[],
         })
     }
+
+    /// Import the NV12 layers of a dmabuf frame as `R8Unorm` and `Rg8Unorm`
+    /// textures. The texture size is the visible frame size, not the padded
+    /// VAAPI surface size, so padding rows are never sampled.
+    #[cfg(feature = "video-dmabuf")]
+    pub fn import_dmabuf(&self, frame: &DmabufFrame) -> Result<(wgpu::Texture, wgpu::Texture)> {
+        if !self.dmabuf {
+            bail!("dmabuf import is not enabled on this GPU");
+        }
+        if frame.width == 0
+            || frame.height == 0
+            || !frame.width.is_multiple_of(2)
+            || !frame.height.is_multiple_of(2)
+        {
+            bail!("dmabuf frame has invalid visible dimensions");
+        }
+
+        let hal = unsafe { self.device.as_hal::<wgpu::hal::api::Vulkan>() }
+            .context("the GPU device is not a Vulkan device")?;
+        tracing::trace!(
+            "import dmabuf frame {}: {}x{} visible, {}x{} surface",
+            frame.id,
+            frame.width,
+            frame.height,
+            frame.surface_width,
+            frame.surface_height
+        );
+
+        let import = |layer: &crate::video_protocol::LayerMeta,
+                      format: wgpu::TextureFormat,
+                      width: u32,
+                      height: u32,
+                      label: &'static str|
+         -> Result<wgpu::Texture> {
+            if layer.planes.len() != 1 {
+                bail!(
+                    "{label} layer has {} planes, expected one",
+                    layer.planes.len()
+                );
+            }
+            let plane = &layer.planes[0];
+            let index = plane.object as usize;
+            let object = frame
+                .objects
+                .get(index)
+                .with_context(|| format!("{label} layer references a missing object"))?;
+            let source = frame
+                .fds
+                .get(index)
+                .with_context(|| format!("{label} layer has no file descriptor"))?;
+            let fd = nix::unistd::dup(source)
+                .with_context(|| format!("cannot duplicate the {label} dmabuf fd"))?;
+
+            let hal_desc = wgpu::hal::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUses::RESOURCE,
+                memory_flags: wgpu::hal::MemoryFlags::empty(),
+                view_formats: Vec::new(),
+            };
+            let hal_texture = unsafe {
+                hal.texture_from_dmabuf_fd(
+                    fd,
+                    &hal_desc,
+                    object.modifier,
+                    u64::from(plane.pitch),
+                    u64::from(plane.offset),
+                )
+            }
+            .map_err(|err| anyhow!("cannot import the {label} dmabuf: {err:?}"))?;
+
+            let descriptor = wgpu::TextureDescriptor {
+                label: Some(label),
+                size: hal_desc.size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            };
+            Ok(unsafe {
+                self.device
+                    .create_texture_from_hal::<wgpu::hal::api::Vulkan>(
+                        hal_texture,
+                        &descriptor,
+                        wgpu::TextureUses::UNINITIALIZED,
+                    )
+            })
+        };
+
+        let luma = frame
+            .layers
+            .iter()
+            .find(|layer| layer.format == FOURCC_R8)
+            .context("dmabuf frame has no R8 luma layer")?;
+        let chroma = frame
+            .layers
+            .iter()
+            .find(|layer| layer.format == FOURCC_GR88)
+            .context("dmabuf frame has no GR88 chroma layer")?;
+
+        let luma_texture = import(
+            luma,
+            wgpu::TextureFormat::R8Unorm,
+            frame.width,
+            frame.height,
+            "lwp-dmabuf-luma",
+        )?;
+        let chroma_texture = import(
+            chroma,
+            wgpu::TextureFormat::Rg8Unorm,
+            frame.width / 2,
+            frame.height / 2,
+            "lwp-dmabuf-chroma",
+        )?;
+        Ok((luma_texture, chroma_texture))
+    }
 }
 
 pub struct OutputSurface {
@@ -475,8 +637,18 @@ pub struct OutputSurface {
     format_b: PixelFormat,
     fit_a: Fit,
     fit_b: Fit,
+    #[cfg(feature = "video-dmabuf")]
+    dmabuf_a: Option<DmabufSlot>,
+    #[cfg(feature = "video-dmabuf")]
+    dmabuf_b: Option<DmabufSlot>,
     params: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
+}
+
+#[cfg(feature = "video-dmabuf")]
+struct DmabufSlot {
+    id: u64,
+    release: std::sync::mpsc::Sender<u64>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -504,12 +676,63 @@ impl OutputSurface {
 
     /// Upload a frame as the "current" image (texture A).
     pub fn set_current(&mut self, gpu: &Gpu, frame: &FrameData, fit: Fit) {
+        #[cfg(feature = "video-dmabuf")]
+        self.release_dmabuf(gpu, Slot::A);
         self.upload_into(gpu, Slot::A, frame, fit);
     }
 
     /// Upload a frame as the incoming image for a crossfade (texture B).
     pub fn set_next(&mut self, gpu: &Gpu, frame: &FrameData, fit: Fit) {
+        #[cfg(feature = "video-dmabuf")]
+        self.release_dmabuf(gpu, Slot::B);
         self.upload_into(gpu, Slot::B, frame, fit);
+    }
+
+    /// Install an imported dmabuf frame as the current image. The previous
+    /// dmabuf frame is released only after all work submitted so far is done.
+    #[cfg(feature = "video-dmabuf")]
+    pub fn set_current_dmabuf(&mut self, gpu: &Gpu, frame: DmabufFrame, fit: Fit) -> Result<()> {
+        let (luma, chroma) = match gpu.import_dmabuf(&frame) {
+            Ok(textures) => textures,
+            Err(err) => {
+                // The frame never reached a texture slot. Release it now so the
+                // helper does not exhaust its in-flight surface budget.
+                let _ = frame.release.send(frame.id);
+                return Err(err);
+            }
+        };
+
+        self.release_dmabuf(gpu, Slot::A);
+        self.texture_a = luma;
+        self.chroma_a = chroma;
+        self.view_a = self.texture_a.create_view(&Default::default());
+        self.chroma_view_a = self.chroma_a.create_view(&Default::default());
+        self.size_a = (frame.width.max(1), frame.height.max(1));
+        self.format_a = PixelFormat::Nv12;
+        self.fit_a = fit;
+        self.dmabuf_a = Some(DmabufSlot {
+            id: frame.id,
+            release: frame.release,
+        });
+        self.rebuild_bind_group(gpu);
+        Ok(())
+    }
+
+    /// Schedule a release for a dmabuf slot after the GPU finishes all work
+    /// submitted so far. The helper then returns the surface to its VAAPI pool.
+    #[cfg(feature = "video-dmabuf")]
+    fn release_dmabuf(&mut self, gpu: &Gpu, slot: Slot) {
+        let slot = match slot {
+            Slot::A => self.dmabuf_a.take(),
+            Slot::B => self.dmabuf_b.take(),
+        };
+        if let Some(slot) = slot {
+            let release = slot.release;
+            let id = slot.id;
+            gpu.queue.on_submitted_work_done(move || {
+                let _ = release.send(id);
+            });
+        }
     }
 
     fn upload_into(&mut self, gpu: &Gpu, slot: Slot, frame: &FrameData, fit: Fit) {
@@ -557,6 +780,13 @@ impl OutputSurface {
         std::mem::swap(&mut self.size_a, &mut self.size_b);
         std::mem::swap(&mut self.format_a, &mut self.format_b);
         std::mem::swap(&mut self.fit_a, &mut self.fit_b);
+        #[cfg(feature = "video-dmabuf")]
+        {
+            // The old current image is still sampled by the final crossfade
+            // draw, so it is not released here. It is released when slot B is
+            // replaced, or when the helper process exits with the source.
+            std::mem::swap(&mut self.dmabuf_a, &mut self.dmabuf_b);
+        }
         self.rebuild_bind_group(gpu);
     }
 

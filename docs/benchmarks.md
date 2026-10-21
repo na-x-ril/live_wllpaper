@@ -17,6 +17,10 @@ numbers forward from another machine.
 | ffmpeg | 9.0.2 |
 | Decoder settings | 1920x1080 budget, 2 threads, 30 fps cap, `video_hwaccel = auto` |
 
+The M4 rows need `cargo build --release --features video-dmabuf`, which links
+FFmpeg and libva into the helper binary only. The default build stays free of
+both.
+
 Test sources:
 
 | Name | Details |
@@ -30,7 +34,8 @@ Test sources:
 - CPU: `/proc/<pid>/stat` fields 14 and 15 (utime and stime) sampled before and
   after a 10 s window, divided by `CLK_TCK` and the window length. Values are
   percent of one core, so 200% means two cores.
-- Combined CPU: daemon plus its `ffmpeg` child over the same window.
+- Combined CPU: daemon plus its `ffmpeg` child over the same window, or the
+  daemon plus its helper process on the dmabuf path.
 - RSS: peak `VmRSS` sampled once per second.
 - Wakeups: `voluntary_ctxt_switches` from `/proc/<pid>/status` over the window,
   reported per second. This counter covers all blocking syscalls, not only
@@ -69,24 +74,59 @@ The second sampler (`measure.sh`) reported 38.7% combined for VA-API and 97.6%
 for software over the same runs. The split above comes from `cpu.sh`; the
 difference is window and startup variance, not a different code path.
 
+### Zero-copy dmabuf import (2026-10-21)
+
+The M4 path decodes through VA-API in a separate helper process, exports each
+surface with `vaExportSurfaceHandle`, and imports the object into a Vulkan
+texture with `wgpu-hal`. The pixels never reach the CPU. The build needs
+`--features video-dmabuf`.
+
+The two rows below are the same binary. The dmabuf rows use the helper; the
+`ffmpeg` rows were measured with `LWP_VIDEO_HELPER` pointing at a missing file,
+which makes the helper lookup fail and the daemon fall back to the command
+line decoder. Samples are 10 to 12 s windows at 30 fps on an empty tag.
+
+| Source | Path | Daemon CPU | Decoder CPU | Combined CPU | Daemon RSS | Decoder RSS | Combined RSS | Wakeups |
+|---|---|---|---|---|---|---|---|---|
+| 1080p | dmabuf | 4.0-4.9% | 2.1-3.0% | 6.3-7.9% | 90.5 MB | 81.0 MB | 171.7 MB | 91/s |
+| 1080p | ffmpeg CLI | 12.1-12.9% | 31.0-31.9% | 43.1-44.8% | 96.4 MB | 171.4 MB | 267.8 MB | 969-1069/s |
+| 4K | dmabuf | 4.2-4.5% | 2.3-2.6% | 6.5-7.1% | 90.5 MB | 109.2 MB | 199.7 MB | 120/s |
+| 4K, scaled to 1080p | ffmpeg CLI | 14.1-14.2% | 29.7-29.8% | 43.9% | 93.4 MB | 212.3 MB | 305.8 MB | - |
+
+The decoder CPU column is the helper process for the dmabuf rows and the
+`ffmpeg` process for the CLI rows. Wakeups are the daemon's
+`voluntary_ctxt_switches` per second; the helper adds 60/s.
+
+The 4K dmabuf row decodes at 3840x2160 and lets the GPU scale to the output,
+while the CLI row decodes 4K down to the 1920x1080 budget in the filter graph.
+The dmabuf path therefore does more decode work and still costs about a sixth
+of the CPU.
+
+The daemon's own share drops from 12-14% to 4-5% because the 1.5 bytes per
+pixel NV12 upload is gone. The decoder share drops from about 31% to 2-3%
+because there is no `hwdownload` to NV12 and no pipe transfer. The remaining
+decoder cost is the VA-API decode itself, which matches the helper probe
+projection in the next section.
+
 ### Decoder helper probe, decode and export only (2026-10-21)
 
-`lwp-video-helper` is the feature-gated probe for the M4 zero-copy path. It
-decodes through VA-API at source resolution, calls `vaExportSurfaceHandle`, and
-closes the exported fds. It does not pass fds over a socket, import into `wgpu`,
-or render yet. The rows below used the release build and shell `time`, not the
-10 s `/proc` sampler.
+`lwp-video-helper` is the feature-gated helper for the M4 zero-copy path. It
+decodes through VA-API at source resolution and calls `vaExportSurfaceHandle`.
+Without `--socket` it is a probe that prints the exported layout and closes the
+descriptors. With `--socket` it serves frames to the daemon. The rows below
+used the release build and shell `time` over the whole file, not the 10 s
+`/proc` sampler.
 
 | Source | Frames | Wall | Decode rate | User | Sys | CPU (unpaced) | CPU per frame | Projected at 30 fps | Helper RSS |
 |---|---|---|---|---|---|---|---|---|---|
-| 1080p | 300 | 0.391 s | 767 fps | 0.06 s | 0.10 s | 39% | 0.53 ms | 1.6% | 84 MB |
-| 4K | 426 | 1.729 s | 246 fps | 0.21 s | 0.31 s | 28% | 1.22 ms | 3.7% | 109 MB |
+| 1080p | 300 | 0.425 s | 766 fps | 0.07 s | 0.10 s | 41% | 0.59 ms | 1.8% | 81 MB |
+| 4K | 426 | 1.778 s | 247 fps | 0.21 s | 0.28 s | 28% | 1.15 ms | 3.5% | 109 MB |
 
 The `%CPU` column is unpaced: the helper decodes as fast as the GPU allows, so
 it is not playback CPU. The projected column is `CPU per frame * 30` and is not
-a measurement. Import, render, pacing, and the surface release protocol are
-excluded. The 4K row decodes at 3840x2160, while the M3 rows decode 4K to a
-1080p budget, so the two are not directly comparable.
+a measurement. The 4K row decodes at 3840x2160, while the M3 rows decode 4K to a
+1080p budget, so the two are not directly comparable. The helper RSS is from
+the daemon runs above, where the helper serves a live socket.
 
 Layout checks:
 
@@ -147,6 +187,13 @@ bytes per pixel instead of 4, and the daemon's share drops from about 20% to
 | VFR pacing | a 2.98 s sample with 60 fps slots and 40.2 fps average decodes to 90 frames at the 30 fps cap, within one frame of its source duration |
 | VA-API fallback | with `LIBVA_DRIVER_NAME=bogus`, `auto` logs the failed attempt and starts the software decoder |
 | Backend policy | `software` omits `-hwaccel`; `vaapi` fails closed when the driver is unusable |
+| dmabuf import | the 1080p and 4K clips animate on screen through the helper, and the visible frame size stays 1920x1080 while the surface is 1920x1088 |
+| dmabuf loop | one helper process served 300 frames, seeked back to the start, and kept serving |
+| dmabuf release | no "too many unreleased frames" error over minutes of playback, so the surface release path works |
+| dmabuf fallback | with a missing `LWP_VIDEO_HELPER` the daemon logs the reason and starts the `ffmpeg` decoder |
+| dmabuf runtime fallback | killing the helper mid-playback logs the broken pipe and restarts the wallpaper on the `ffmpeg` path |
+| dmabuf `--once` | playback stops at EOF, the last frame stays on screen, and the helper is reaped with the source |
+| VFR guard | a 40.2 fps average with a 60 fps real rate is refused by the helper path and stays on `ffmpeg` |
 
 ## Interpretation
 
@@ -156,16 +203,24 @@ bytes per pixel instead of 4, and the daemon's share drops from about 20% to
   cores, a 3.1x reduction. Software decode plus NV12 lands at 1.03 cores, so
   hardware decode is responsible for most of the win and the NV12 upload is
   responsible for the daemon share dropping from about 20% to 11-13%.
-- The M3 target of 12% of one core is still not met. With VA-API the remaining
-  cost is decode, `hwdownload`, and pipe transfer: `ffmpeg` alone is about 30%
-  of a core. Zero-copy dmabuf import in M4 is the next step, not a different
-  upload format.
-- Wakeups during VA-API playback are about 760/s, down from 1.9k to 3.7k/s with
-  RGBA. NV12 carries 1.5 bytes per pixel, and `ffmpeg` writes 32 KiB AVIO
-  chunks, so a frame costs fewer blocking reads. This is producer/consumer flow
-  control, not a poll loop: the counter is zero when playback stops.
-- The RSS target of 150 MB is met for the daemon in a fresh process (84 MB).
-  The decoder process uses 211 MB with VA-API and 256 MB with software.
+- Zero-copy dmabuf import removes the remaining transfer cost. The 4K source
+  drops from 43.9% to 6.5-7.1% of one core combined, a 6.2x reduction, and the
+  1080p source from 43.1-44.8% to 6.3-7.9%, a 6.7x reduction. The daemon's own
+  share falls from 12-14% to 4-5% because the NV12 upload is gone, and the
+  decoder's share falls from about 31% to 2-3% because there is no
+  `hwdownload` and no pipe. The M3 target of 12% of one core is met by the
+  combined cost.
+- The plan's 3% row for a VA-API video is not met: the daemon alone is at 4-5%
+  and the helper adds 2-3%. The remaining daemon cost is the socket round
+  trip, the Vulkan draw, and the Wayland commit, not a pixel copy.
+- Wakeups during dmabuf playback are about 91-120/s in the daemon and 60/s in
+  the helper, down from 969-1069/s with the `ffmpeg` pipe. The counter is zero
+  when playback stops, so this is frame pacing and not a poll loop.
+- The RSS target of 150 MB is met by the daemon in both paths (90-96 MB). The
+  decoder process is 81 MB for the 1080p helper, 109 MB for the 4K helper,
+  171 MB for the `ffmpeg` VA-API decoder, and 212 MB for the 4K `ffmpeg`
+  decoder. The combined RSS drops from 268 MB to 172 MB at 1080p and from
+  306 MB to 200 MB at 4K.
 - Colours assume BT.709 limited range, which is correct for the HD sources used
   here. HDR, full-range, and BT.601 SD sources are not detected yet.
 
@@ -180,5 +235,12 @@ bytes per pixel instead of 4, and the daemon's share drops from about 20% to
   samplers differed by up to five percentage points on the software run.
 - The 1080p clip was not re-measured with NV12; its rows are the RGBA baseline.
 - The 1080p clip is a re-encode of the 4K source, not an independent sample.
+- The dmabuf rows decode at source resolution and let the GPU scale, while the
+  `ffmpeg` rows scale in the filter graph to the 1920x1080 budget. The two
+  paths therefore render at different quality, and the dmabuf path does more
+  decode work for the 4K source.
+- The helper protocol allocates a small JSON message and the metadata vectors
+  per frame. This is far below the pixel cost, but the plan's "no per-frame
+  allocation" rule is not met on the dmabuf path.
 - GPU utilization and package power were not measured; `radeontop` or `turbostat`
   runs should be added when those budgets become part of a milestone.

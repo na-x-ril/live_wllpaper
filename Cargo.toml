@@ -30,7 +30,7 @@ ffmpeg-sys-next = { version = "9.0.1", optional = true, default-features = false
 image = { version = "0.25.9", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff"] }
 kamadak-exif = "0.6.1"
 libc = { version = "0.2", optional = true }
-nix = { version = "0.31.3", features = ["fs", "signal", "socket", "user"] }
+nix = { version = "0.31.3", features = ["fs", "poll", "signal", "socket", "uio", "user"] }
 pollster = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

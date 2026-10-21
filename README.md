@@ -122,7 +122,7 @@ src/
   ipc/               newline-delimited JSON protocol
   render/            wgpu device, surface, fit and fade shader
   source/            still, animated, video, fit math
-  util/              paths, logging, exit codes
+  util/              dimension rules, paths, logging, exit codes
   wayland/           registry/global probing
 flake.nix            dev shell + package
 docs/benchmarks.md   measured CPU, RSS, and idle cost

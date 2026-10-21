@@ -25,6 +25,14 @@ use ffmpeg_sys_next as ffi;
 #[path = "video_protocol.rs"]
 mod protocol;
 
+/// The helper only needs the dimension rules from the shared utilities. The
+/// inline module resolves to `src/util/dims.rs`, the same file the daemon
+/// uses, so both agree on what "even" means.
+#[allow(dead_code)]
+mod util {
+    pub mod dims;
+}
+
 const VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2: u32 = 0x4000_0000;
 const VA_STATUS_SUCCESS: c_int = 0;
 

@@ -192,6 +192,7 @@ bytes per pixel instead of 4, and the daemon's share drops from about 20% to
 | dmabuf release | no "too many unreleased frames" error over minutes of playback, so the surface release path works |
 | dmabuf fallback | with a missing `LWP_VIDEO_HELPER` the daemon logs the reason and starts the `ffmpeg` decoder |
 | dmabuf runtime fallback | killing the helper mid-playback logs the broken pipe and restarts the wallpaper on the `ffmpeg` path |
+| dmabuf texture reuse | the same fallback at the same 1920x1080 size replaces the imported texture instead of writing into it, so the daemon survives |
 | dmabuf `--once` | playback stops at EOF, the last frame stays on screen, and the helper is reaped with the source |
 | VFR guard | a 40.2 fps average with a 60 fps real rate is refused by the helper path and stays on `ffmpeg` |
 

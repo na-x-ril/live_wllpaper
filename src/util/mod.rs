@@ -1,5 +1,6 @@
-//! Shared helpers: logging, XDG paths, exit codes.
+//! Shared helpers: dimension rules, logging, XDG paths, exit codes.
 
+pub mod dims;
 pub mod logging;
 pub mod paths;
 

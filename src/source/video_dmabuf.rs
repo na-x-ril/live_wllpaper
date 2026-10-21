@@ -24,6 +24,7 @@ use nix::sys::socket::{
 
 use super::FrameData;
 use super::video::{HwAccel, VideoOptions, decode_rate, probe};
+use crate::util::dims;
 use crate::util::paths;
 use crate::video_protocol::{self as protocol, LayerMeta, ObjectMeta};
 
@@ -77,7 +78,7 @@ impl DmabufVideo {
         if probe.rotation.rem_euclid(360) != 0 {
             bail!("rotated source uses the ffmpeg path");
         }
-        if !probe.width.is_multiple_of(2) || !probe.height.is_multiple_of(2) {
+        if !dims::is_even(probe.width) || !dims::is_even(probe.height) {
             bail!("odd frame size uses the ffmpeg path");
         }
         let (decode_fps, delay) = decode_rate(probe.fps, options.fps);

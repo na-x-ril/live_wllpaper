@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{FrameData, MIN_FRAME_DELAY};
+use crate::util::dims;
 
 /// Extensions routed to the video decoder before the image decoder is tried.
 const VIDEO_EXTENSIONS: &[&str] = &[
@@ -403,7 +404,7 @@ fn decode_size(width: u32, height: u32, max_width: u32, max_height: u32) -> (u32
 
 /// NV12 needs even dimensions: one chroma pair covers a 2x2 luma block.
 fn even(value: u32) -> u32 {
-    value.max(2) & !1
+    dims::round_down_even(value)
 }
 
 fn round_even(value: f32) -> u32 {

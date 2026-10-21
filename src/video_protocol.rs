@@ -22,6 +22,10 @@ use nix::sys::socket::{ControlMessage, ControlMessageOwned, MsgFlags, UnixAddr, 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
+// This file sits at the crate root in both binaries, so `super` is the crate
+// root in each of them.
+use super::util::dims;
+
 /// The NV12 luma layer format reported by `vaExportSurfaceHandle`.
 pub const FOURCC_R8: u32 = 0x2020_3852;
 /// The interleaved NV12 chroma layer format reported by `vaExportSurfaceHandle`.
@@ -115,7 +119,7 @@ impl FrameMeta {
         if self.width == 0 || self.height == 0 {
             bail!("dmabuf frame has empty visible dimensions");
         }
-        if !self.width.is_multiple_of(2) || !self.height.is_multiple_of(2) {
+        if !dims::is_even(self.width) || !dims::is_even(self.height) {
             bail!(
                 "dmabuf frame {}x{} is not NV12 aligned",
                 self.width,

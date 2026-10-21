@@ -23,6 +23,7 @@ use crate::source::fit;
 #[cfg(feature = "video-dmabuf")]
 use crate::source::video_dmabuf::DmabufFrame;
 use crate::source::{FrameData, PixelFormat};
+use crate::util::dims;
 #[cfg(feature = "video-dmabuf")]
 use crate::video_protocol::{FOURCC_GR88, FOURCC_R8};
 
@@ -82,13 +83,28 @@ fn texture_format(format: PixelFormat) -> wgpu::TextureFormat {
     }
 }
 
+/// Decide whether a slot needs a fresh texture for an incoming frame.
+///
+/// An imported dmabuf texture is never written into. It is created without
+/// `COPY_DST` and its memory belongs to the helper, so it is replaced
+/// instead of reused, even when the size and the format match.
+fn needs_fresh_texture(
+    imported: bool,
+    dims: (u32, u32),
+    format: PixelFormat,
+    current_dims: (u32, u32),
+    current_format: PixelFormat,
+) -> bool {
+    imported || dims != current_dims || format != current_format
+}
+
 /// The interleaved NV12 chroma plane is one RG8 texel per 2x2 pixel block.
 fn chroma_size(format: PixelFormat, width: u32, height: u32) -> (u32, u32) {
     match format {
         PixelFormat::Rgba => (1, 1),
         PixelFormat::Nv12 => {
-            debug_assert_eq!(width % 2, 0, "NV12 needs an even width");
-            debug_assert_eq!(height % 2, 0, "NV12 needs an even height");
+            debug_assert!(dims::is_even(width), "NV12 needs an even width");
+            debug_assert!(dims::is_even(height), "NV12 needs an even height");
             ((width / 2).max(1), (height / 2).max(1))
         }
     }
@@ -500,8 +516,8 @@ impl Gpu {
         }
         if frame.width == 0
             || frame.height == 0
-            || !frame.width.is_multiple_of(2)
-            || !frame.height.is_multiple_of(2)
+            || !dims::is_even(frame.width)
+            || !dims::is_even(frame.height)
         {
             bail!("dmabuf frame has invalid visible dimensions");
         }
@@ -675,17 +691,21 @@ impl OutputSurface {
     }
 
     /// Upload a frame as the "current" image (texture A).
+    ///
+    /// The upload comes first so that `upload_into` still sees the slot as
+    /// holding an imported texture and replaces it. A CPU frame must never
+    /// be written into an imported texture.
     pub fn set_current(&mut self, gpu: &Gpu, frame: &FrameData, fit: Fit) {
+        self.upload_into(gpu, Slot::A, frame, fit);
         #[cfg(feature = "video-dmabuf")]
         self.release_dmabuf(gpu, Slot::A);
-        self.upload_into(gpu, Slot::A, frame, fit);
     }
 
     /// Upload a frame as the incoming image for a crossfade (texture B).
     pub fn set_next(&mut self, gpu: &Gpu, frame: &FrameData, fit: Fit) {
+        self.upload_into(gpu, Slot::B, frame, fit);
         #[cfg(feature = "video-dmabuf")]
         self.release_dmabuf(gpu, Slot::B);
-        self.upload_into(gpu, Slot::B, frame, fit);
     }
 
     /// Install an imported dmabuf frame as the current image. The previous
@@ -735,12 +755,36 @@ impl OutputSurface {
         }
     }
 
+    /// True when the slot currently shows an imported dmabuf texture.
+    ///
+    /// An imported texture is backed by memory the helper owns, and it is
+    /// created without `COPY_DST`. A CPU upload must therefore replace the
+    /// texture instead of writing into it.
+    #[cfg(feature = "video-dmabuf")]
+    fn dmabuf_backed(&self, slot: Slot) -> bool {
+        match slot {
+            Slot::A => self.dmabuf_a.is_some(),
+            Slot::B => self.dmabuf_b.is_some(),
+        }
+    }
+
+    #[cfg(not(feature = "video-dmabuf"))]
+    fn dmabuf_backed(&self, _slot: Slot) -> bool {
+        false
+    }
+
     fn upload_into(&mut self, gpu: &Gpu, slot: Slot, frame: &FrameData, fit: Fit) {
         let dims = (frame.width.max(1), frame.height.max(1));
         let chroma = chroma_size(frame.format, dims.0, dims.1);
         match slot {
             Slot::A => {
-                if dims != self.size_a || frame.format != self.format_a {
+                if needs_fresh_texture(
+                    self.dmabuf_backed(slot),
+                    dims,
+                    frame.format,
+                    self.size_a,
+                    self.format_a,
+                ) {
                     self.texture_a =
                         gpu.create_texture(dims.0, dims.1, texture_format(frame.format));
                     self.chroma_a =
@@ -755,7 +799,13 @@ impl OutputSurface {
                 self.fit_a = fit;
             }
             Slot::B => {
-                if dims != self.size_b || frame.format != self.format_b {
+                if needs_fresh_texture(
+                    self.dmabuf_backed(slot),
+                    dims,
+                    frame.format,
+                    self.size_b,
+                    self.format_b,
+                ) {
                     self.texture_b =
                         gpu.create_texture(dims.0, dims.1, texture_format(frame.format));
                     self.chroma_b =
@@ -987,5 +1037,41 @@ mod tests {
         assert_eq!(std::mem::offset_of!(Params, clamp_a), 32);
         assert_eq!(std::mem::offset_of!(Params, format_a), 44);
         assert_eq!(std::mem::offset_of!(Params, format_b), 48);
+    }
+
+    #[test]
+    fn an_imported_texture_is_never_written_into() {
+        let dims = (1920, 1080);
+        // Same size and format, but the slot holds an imported texture.
+        assert!(needs_fresh_texture(
+            true,
+            dims,
+            PixelFormat::Nv12,
+            dims,
+            PixelFormat::Nv12
+        ));
+        // A plain CPU texture with the same size and format is reused.
+        assert!(!needs_fresh_texture(
+            false,
+            dims,
+            PixelFormat::Nv12,
+            dims,
+            PixelFormat::Nv12
+        ));
+        // A different size or format also forces a new texture.
+        assert!(needs_fresh_texture(
+            false,
+            (1280, 720),
+            PixelFormat::Nv12,
+            dims,
+            PixelFormat::Nv12
+        ));
+        assert!(needs_fresh_texture(
+            false,
+            dims,
+            PixelFormat::Rgba,
+            dims,
+            PixelFormat::Nv12
+        ));
     }
 }

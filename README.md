@@ -42,12 +42,18 @@ them out of process and never opens an audio device. Hardware decode uses
 VA-API when the ffmpeg build and the GPU driver support it (AMD and Intel on
 Mesa), and falls back to software otherwise.
 
+The release profile links without LTO, because the fat link of the wgpu
+dependency tree takes minutes and buys no measurable runtime. A link takes
+about half a minute. `cargo build --profile release-fat` produces the smallest
+binary, about 1.2 MB less, at the cost of three minutes.
+
 ### Zero-copy video (optional)
 
 The `video-dmabuf` feature adds a zero-copy path. A separate helper process
 decodes through VA-API, exports each surface as a DRM PRIME dmabuf, and sends it
 over a Unix socket. The daemon imports the surface into a Vulkan texture, so
-the pixels never reach the CPU.
+the pixels never reach the CPU. It cuts the CPU cost of a 4K video from about
+44% of one core to about 7%.
 
 ```bash
 cargo build --release --features video-dmabuf
@@ -57,9 +63,10 @@ The feature needs FFmpeg and libva development files at build time, so the
 default build stays free of both. The daemon looks for the helper next to its
 own executable, on `PATH`, or at `LWP_VIDEO_HELPER`. If the helper is missing
 or fails, the daemon logs the reason and falls back to the `ffmpeg` command
-line, so video keeps working either way. `lwp doctor` reports which path is
-available. The zero-copy path handles constant rate, unrotated sources;
-everything else uses the `ffmpeg` path, which can resample and rotate.
+line, so video keeps working either way. `lwp doctor` reports which path the
+build can use, and the daemon logs it at startup. The zero-copy path handles
+constant rate, unrotated sources; everything else uses the `ffmpeg` path,
+which can resample and rotate.
 
 ### Nix packages
 

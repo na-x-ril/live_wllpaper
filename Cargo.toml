@@ -44,10 +44,21 @@ wayland-protocols-wlr = { version = "0.3.12", features = ["client"] }
 wgpu = { version = "30", default-features = false, features = ["std", "vulkan", "gles", "wgsl"] }
 
 [profile.release]
-lto = "fat"
-codegen-units = 1
+# The fat link of the wgpu dependency tree takes minutes and buys no
+# measurable runtime: the same playback measured 6.6% with fat LTO and 6.4%
+# without it. The default release build therefore links without LTO, and
+# `cargo build --release` stays at about half a minute.
+lto = false
+codegen-units = 16
 panic = "abort"
 strip = "symbols"
+
+# The smallest binary, for the packaged build. It costs about three minutes
+# per link.
+[profile.release-fat]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
 
 [profile.dev]
 debug = 1

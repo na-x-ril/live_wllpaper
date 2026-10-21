@@ -425,8 +425,12 @@ fn print_human(report: &Report) {
     }
     match &report.video.dmabuf_helper {
         Some(path) => println!("  {:<9}zero-copy helper: {path}", "ok"),
-        None => println!(
+        None if crate::daemon::HAS_ZERO_COPY => println!(
             "  {:<9}zero-copy helper not found, video uses the ffmpeg command line",
+            "note"
+        ),
+        None => println!(
+            "  {:<9}this build has no zero-copy support, video uses the ffmpeg command line",
             "note"
         ),
     }

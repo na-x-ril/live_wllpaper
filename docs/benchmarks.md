@@ -17,9 +17,14 @@ numbers forward from another machine.
 | ffmpeg | 9.0.2 |
 | Decoder settings | 1920x1080 budget, 2 threads, 30 fps cap, `video_hwaccel = auto` |
 
-The M4 rows need `cargo build --release --features video-dmabuf`, which links
-FFmpeg and libva into the helper binary only. The default build stays free of
-both.
+The zero-copy rows need `cargo build --release --features video-dmabuf`, which
+links FFmpeg and libva into the helper binary only. The default build stays free
+of both.
+
+The release profile links without LTO, because the fat link of the wgpu
+dependency tree takes three minutes and buys no measurable runtime: the same
+1080p playback measured 6.6% combined with fat LTO and 6.4% without it. The
+rows below therefore hold for both.
 
 Test sources:
 

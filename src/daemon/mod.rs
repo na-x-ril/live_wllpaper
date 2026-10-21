@@ -49,6 +49,9 @@ use self::store::{Assignment, Store};
 
 const NAMESPACE: &str = "lwp";
 
+/// True when this build can decode video without a pixel copy.
+pub const HAS_ZERO_COPY: bool = cfg!(feature = "video-dmabuf");
+
 /// How often a failed present is retried before the output waits for the next
 /// source frame (or the next command) instead of polling.
 const MAX_REDRAW_ATTEMPTS: u32 = 5;
@@ -147,6 +150,14 @@ pub fn run(_foreground: bool) -> Result<()> {
         app.outputs.len(),
         socket_path.display()
     );
+    if HAS_ZERO_COPY {
+        tracing::info!("video decodes through the zero-copy dmabuf path");
+    } else {
+        tracing::info!(
+            "video decodes through the ffmpeg command line; rebuild with \
+             --features video-dmabuf for the zero-copy path"
+        );
+    }
 
     let (tx, rx) = channel::<Envelope>();
     ipc::serve(listener, tx);

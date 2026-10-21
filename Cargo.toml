@@ -39,7 +39,7 @@ smithay-client-toolkit = { version = "0.21", default-features = false, features 
 toml = "1.1.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-wayland-client = { version = "0.31", features = ["system", "dlopen"] }
+wayland-client = { version = "0.31", features = ["system"] }
 wayland-protocols-wlr = { version = "0.3.12", features = ["client"] }
 wgpu = { version = "30", default-features = false, features = ["std", "vulkan", "gles", "wgsl"] }
 

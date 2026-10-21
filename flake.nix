@@ -34,6 +34,15 @@
             libGL
             dbus
           ];
+          # The daemon loads the wayland client, the Vulkan loader, and the GL
+          # loader when it starts, so their directories have to be in the run
+          # path. The run path of the binary cannot carry them, because the
+          # fixup drops every directory that no linked library needs.
+          runtimeDependencies = [
+            wayland
+            vulkan-loader
+            libGL
+          ];
           doCheck = true;
           meta = {
             description = "GPU-accelerated static and live wallpapers for Wayland";
@@ -68,6 +77,15 @@
             ffmpeg
             libva
             dbus
+          ];
+          # The daemon loads the wayland client, the Vulkan loader, and the GL
+          # loader when it starts, so their directories have to be in the run
+          # path. The run path of the binary cannot carry them, because the
+          # fixup drops every directory that no linked library needs.
+          runtimeDependencies = [
+            wayland
+            vulkan-loader
+            libGL
           ];
           # bindgen calls libclang directly, so it does not receive the glibc
           # include path that the Nix cc wrapper adds to NIX_CFLAGS_COMPILE.

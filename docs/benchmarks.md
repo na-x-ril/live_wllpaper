@@ -1,0 +1,147 @@
+# Benchmarks
+
+Measured values only. Re-run the scripts before quoting a number; do not carry
+numbers forward from another machine.
+
+## Environment
+
+| Item | Value |
+|---|---|
+| Date | 2026-10-21 |
+| CPU | AMD Ryzen 5 7520U (4 cores, 8 threads) |
+| GPU | AMD Radeon 610M (RADV RAPHAEL_MENDOCINO, Mesa 26.2.5) |
+| Output | eDP-1, 3840x2160, scale 1 |
+| Compositor | mango 0.18 on wlroots 0.20 (NixOS, kernel 7.2.10) |
+| Renderer | Vulkan via `wgpu`, `PresentMode::Fifo` |
+| Build | `cargo build --release` (LTO, stripped) |
+| ffmpeg | 9.0.2 |
+| Decoder settings | 1920x1080 budget, 2 threads, 30 fps cap, `video_hwaccel = auto` |
+
+Test sources:
+
+| Name | Details |
+|---|---|
+| 4K source | H.264, 3840x2160, 30 fps, 12.0 Mbps, 14.2 s, 21 MB |
+| 1080p source | H.264, 1920x1080, 30 fps, 1.9 Mbps, 10 s, re-encoded from the 4K source with `libx264 -preset medium -crf 20` |
+| Still | PNG, 3840x2160 |
+
+## Method
+
+- CPU: `/proc/<pid>/stat` fields 14 and 15 (utime and stime) sampled before and
+  after a 10 s window, divided by `CLK_TCK` and the window length. Values are
+  percent of one core, so 200% means two cores.
+- Combined CPU: daemon plus its `ffmpeg` child over the same window.
+- RSS: peak `VmRSS` sampled once per second.
+- Wakeups: `voluntary_ctxt_switches` from `/proc/<pid>/status` over the window,
+  reported per second. This counter covers all blocking syscalls, not only
+  timers.
+- Idle checks used the same scripts over 5 to 10 s windows.
+
+Scripts live in `.void/` and are not part of the repository build.
+
+## Idle
+
+| State | Daemon CPU | Combined CPU | Daemon RSS | Wakeups |
+|---|---|---|---|---|
+| Static 4K PNG, 5 s | 0.0% | 0.0% | 138 MB | 0 |
+| Video paused, 5 s | 0.0% | 0.0% | 138 MB | 0 |
+| Video finished with `--once`, 5 s | 0.0% | 0.0% | 138 MB | 0 |
+
+A static wallpaper leaves no timer registered, so the event loop sleeps until
+the next IPC or Wayland event. Paused and finished video behaves the same: the
+decoder process stays resident when paused, and is reaped at EOF with `--once`.
+The 138 MB figure comes from a process that had displayed a 4K still; a fresh
+daemon that only plays video reports 84 MB.
+
+## Video playback
+
+### NV12 upload and VA-API (2026-10-21)
+
+All rows are 10 s samples with playback running at 30 fps on an empty tag, so
+the wallpaper is fully visible. `video_hwaccel` selected the backend.
+
+| Source | Backend | Daemon CPU | ffmpeg CPU | Combined CPU | Daemon RSS | ffmpeg RSS | Wakeups |
+|---|---|---|---|---|---|---|---|
+| 4K, decoded to 1080p | VA-API | 13.1% | 29.7% | 42.8% | 84 MB | 211 MB | 758/s |
+| 4K, decoded to 1080p | software | 10.7% | 91.8% | 102.5% | 84 MB | 256 MB | 1041/s |
+
+The second sampler (`measure.sh`) reported 38.7% combined for VA-API and 97.6%
+for software over the same runs. The split above comes from `cpu.sh`; the
+difference is window and startup variance, not a different code path.
+
+### Baseline, RGBA upload (2026-10-20)
+
+These rows use the previous software decoder that converted to RGBA on the CPU
+and uploaded 8.3 MB per 1080p frame.
+
+| Source | Run | Daemon CPU | ffmpeg CPU | Combined CPU | Daemon RSS | ffmpeg RSS | Wakeups |
+|---|---|---|---|---|---|---|---|
+| 4K, decoded to 1080p | 1 | 20.5% | 112.8% | 133.3% | 152 MB | 368 MB | 2916/s |
+| 4K, decoded to 1080p | 2 | 20.2% | 113.3% | 133.5% | 152 MB | 368 MB | 3611/s |
+| 4K, decoded to 1080p | 3 | 20.1% | 114.2% | 134.3% | 152 MB | 368 MB | 3737/s |
+| 4K, fresh daemon | 4 | 21.7% | 112.8% | 134.5% | 88 MB | 376 MB | 1872/s |
+| 1080p, no scaling | 1 | 24.9% | 64.8% | 89.7% | 152 MB | 272 MB | 3122/s |
+| 1080p, no scaling | 2 | 24.3% | 64.8% | 89.1% | 152 MB | 272 MB | 3674/s |
+| 1080p, no scaling | 3 | 24.7% | 65.3% | 90.0% | 152 MB | 272 MB | 3522/s |
+
+The 152 MB daemon RSS rows in the baseline come from a long-lived process that
+had displayed a 4K still earlier. A freshly started daemon playing the same
+video reports 88 MB, which is the steady-state video figure. The NV12 build
+reports 84 MB in both backend rows.
+
+In the baseline, the 1080p source spends less time in decode but the same
+amount in the daemon, because both cases upload 1920x1080 RGBA at 30 fps. That
+made upload cost the daemon's main CPU component. With NV12 the upload is 1.5
+bytes per pixel instead of 4, and the daemon's share drops from about 20% to
+11-13% on the same source.
+
+## Functional checks
+
+| Check | Result |
+|---|---|
+| Present rate | 150 presents in 5 s (30/s), measured with a trace build |
+| Pause | two screenshots 2 s apart are identical, 0 wakeups |
+| Resume | screenshots taken 1 s apart differ, present rate returns to 30/s |
+| Loop seam | one `ffmpeg` process stayed alive for 5 min 50 s across many 14.2 s loops |
+| `--once` | stops at EOF, 0 wakeups, `ffmpeg` reaped (no zombie) |
+| Restore | a restarted daemon restores the saved video assignment |
+| Static idle | 0 voluntary context switches over 10 s |
+| NV12 colors | screenshot matches the source frame: red hair, orange eyes, dark red background |
+| VFR pacing | a 2.98 s sample with 60 fps slots and 40.2 fps average decodes to 90 frames at the 30 fps cap, within one frame of its source duration |
+| VA-API fallback | with `LIBVA_DRIVER_NAME=bogus`, `auto` logs the failed attempt and starts the software decoder |
+| Backend policy | `software` omits `-hwaccel`; `vaapi` fails closed when the driver is unusable |
+
+## Interpretation
+
+- The idle rule holds: a static, paused, or finished wallpaper causes zero
+  timer wakeups and zero CPU.
+- VA-API plus NV12 cuts the 4K source from about 1.34 cores combined to 0.43
+  cores, a 3.1x reduction. Software decode plus NV12 lands at 1.03 cores, so
+  hardware decode is responsible for most of the win and the NV12 upload is
+  responsible for the daemon share dropping from about 20% to 11-13%.
+- The M3 target of 12% of one core is still not met. With VA-API the remaining
+  cost is decode, `hwdownload`, and pipe transfer: `ffmpeg` alone is about 30%
+  of a core. Zero-copy dmabuf import in M4 is the next step, not a different
+  upload format.
+- Wakeups during VA-API playback are about 760/s, down from 1.9k to 3.7k/s with
+  RGBA. NV12 carries 1.5 bytes per pixel, and `ffmpeg` writes 32 KiB AVIO
+  chunks, so a frame costs fewer blocking reads. This is producer/consumer flow
+  control, not a poll loop: the counter is zero when playback stops.
+- The RSS target of 150 MB is met for the daemon in a fresh process (84 MB).
+  The decoder process uses 211 MB with VA-API and 256 MB with software.
+- Colours assume BT.709 limited range, which is correct for the HD sources used
+  here. HDR, full-range, and BT.601 SD sources are not detected yet.
+
+## Limitations
+
+- The RGBA baseline ran with a Zen Browser window on another tag playing a
+  YouTube video during every run, which adds scheduler and GPU contention, so
+  those numbers are conservative upper bounds. The NV12 runs used an empty tag
+  with the browser idle.
+- Samples are 10 s long and the tick resolution is 10 ms, so single-run CPU
+  values have about one percentage point of quantization error. The two
+  samplers differed by up to five percentage points on the software run.
+- The 1080p clip was not re-measured with NV12; its rows are the RGBA baseline.
+- The 1080p clip is a re-encode of the 4K source, not an independent sample.
+- GPU utilization and package power were not measured; `radeontop` or `turbostat`
+  runs should be added when those budgets become part of a milestone.

@@ -1,5 +1,5 @@
 //! Command-line surface. Intentionally thin: the CLI is only an IPC client.
-//! See `PLAN.md` §8 for the full command contract.
+//! The daemon owns all state; every command maps to one request.
 
 use std::path::PathBuf;
 
@@ -111,7 +111,8 @@ pub struct PlaylistArgs {
     pub playlist: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Fit {
     Cover,
     Contain,
@@ -135,7 +136,8 @@ impl Fit {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Transition {
     Fade,
     None,

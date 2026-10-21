@@ -31,6 +31,7 @@ struct Report {
     wayland: WaylandSection,
     checks: Vec<Check>,
     gpu: GpuSection,
+    video: VideoSection,
     daemon: DaemonSection,
 }
 
@@ -71,6 +72,15 @@ struct AdapterRow {
     device_type: String,
     driver: String,
     software: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct VideoSection {
+    ffmpeg: Option<String>,
+    ffprobe: Option<String>,
+    available: bool,
+    vaapi: bool,
+    render_node: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -125,6 +135,7 @@ fn collect() -> Report {
         .collect::<Vec<_>>();
 
     let gpu = probe_gpu();
+    let video = probe_video();
     let socket = paths::socket_path();
 
     let mut problems = Vec::new();
@@ -160,6 +171,7 @@ fn collect() -> Report {
         },
         checks,
         gpu,
+        video,
         daemon: DaemonSection {
             running: socket.exists(),
             socket: socket.display().to_string(),
@@ -215,6 +227,53 @@ fn probe_gpu() -> GpuSection {
             error: Some(format!("GPU probe panicked: {}", panic_message(&panic))),
         },
     }
+}
+
+fn probe_video() -> VideoSection {
+    let ffmpeg = command_version("ffmpeg");
+    let ffprobe = command_version("ffprobe");
+    VideoSection {
+        available: ffmpeg.is_some() && ffprobe.is_some(),
+        vaapi: ffmpeg_advertises_vaapi(),
+        render_node: has_render_node(),
+        ffmpeg,
+        ffprobe,
+    }
+}
+
+/// True when the ffmpeg build has the VA-API hwaccel compiled in. This does
+/// not prove a device works; the daemon still probes by decoding one frame.
+fn ffmpeg_advertises_vaapi() -> bool {
+    let output = std::process::Command::new("ffmpeg")
+        .args(["-hide_banner", "-hwaccels"])
+        .output();
+    let Ok(output) = output else {
+        return false;
+    };
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .any(|line| line.trim() == "vaapi")
+}
+
+fn has_render_node() -> bool {
+    let Ok(entries) = std::fs::read_dir("/dev/dri") else {
+        return false;
+    };
+    entries
+        .flatten()
+        .any(|entry| entry.file_name().to_string_lossy().starts_with("renderD"))
+}
+
+fn command_version(command: &str) -> Option<String> {
+    let output = std::process::Command::new(command)
+        .arg("-version")
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    text.lines().next().map(|line| line.trim().to_string())
 }
 
 fn is_software(info: &wgpu::AdapterInfo) -> bool {
@@ -309,6 +368,42 @@ fn print_human(report: &Report) {
             };
             println!("  {:<9}{}{}{}", "", adapter.device_type, software, driver);
         }
+    }
+    println!();
+
+    println!("video");
+    if report.video.available {
+        println!(
+            "  {:<9}{}",
+            "ok",
+            report.video.ffmpeg.as_deref().unwrap_or("ffmpeg")
+        );
+        println!(
+            "  {:<9}{}",
+            "ok",
+            report.video.ffprobe.as_deref().unwrap_or("ffprobe")
+        );
+        if report.video.vaapi {
+            let suffix = if report.video.render_node {
+                ""
+            } else {
+                " (no /dev/dri render node found)"
+            };
+            println!(
+                "  {:<9}vaapi advertised, hardware decode is tried first{}",
+                "ok", suffix
+            );
+        } else {
+            println!(
+                "  {:<9}vaapi not advertised, video decodes on the CPU",
+                "note"
+            );
+        }
+    } else {
+        println!(
+            "  {:<9}ffmpeg and ffprobe are required for video wallpapers",
+            "note"
+        );
     }
     println!();
 

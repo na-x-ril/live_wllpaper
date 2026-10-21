@@ -55,7 +55,7 @@ strip = "symbols"
 
 # The smallest binary, for the packaged build. It costs about three minutes
 # per link.
-[profile.release-fat]
+[profile.releasefat]
 inherits = "release"
 lto = "fat"
 codegen-units = 1

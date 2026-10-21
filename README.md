@@ -44,7 +44,7 @@ Mesa), and falls back to software otherwise.
 
 The release profile links without LTO, because the fat link of the wgpu
 dependency tree takes minutes and buys no measurable runtime. A link takes
-about half a minute. `cargo build --profile release-fat` produces the smallest
+about half a minute. `cargo build --profile releasefat` produces the smallest
 binary, about 1.2 MB less, at the cost of three minutes.
 
 ### Zero-copy video (optional)

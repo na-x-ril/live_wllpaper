@@ -22,6 +22,10 @@
           version = "0.1.0";
           src = pkgs.lib.cleanSource ./.;
           cargoLock.lockFile = ./Cargo.lock;
+          # The package links with fat LTO, because the size matters for a
+          # release and the link happens once. A local build uses the default
+          # release profile, which is much faster.
+          buildType = "releasefat";
           nativeBuildInputs = [ pkgs.pkg-config ];
           buildInputs = with pkgs; [
             wayland
@@ -50,6 +54,7 @@
           src = pkgs.lib.cleanSource ./.;
           cargoLock.lockFile = ./Cargo.lock;
           buildFeatures = [ "video-dmabuf" ];
+          buildType = "releasefat";
           nativeBuildInputs = with pkgs; [
             pkg-config
             clang

@@ -26,7 +26,10 @@
           # release and the link happens once. A local build uses the default
           # release profile, which is much faster.
           buildType = "releasefat";
-          nativeBuildInputs = [ pkgs.pkg-config ];
+          nativeBuildInputs = [
+            pkgs.pkg-config
+            pkgs.makeWrapper
+          ];
           buildInputs = with pkgs; [
             wayland
             libxkbcommon
@@ -34,15 +37,18 @@
             libGL
             dbus
           ];
-          # The daemon loads the wayland client, the Vulkan loader, and the GL
-          # loader when it starts, so their directories have to be in the run
-          # path. The run path of the binary cannot carry them, because the
-          # fixup drops every directory that no linked library needs.
-          runtimeDependencies = [
-            pkgs.wayland
-            pkgs.vulkan-loader
-            pkgs.libGL
-          ];
+          # The daemon loads the wayland client, the Vulkan loader, the GL
+          # loader, and the VA-API driver when it starts. The run path of the
+          # binary cannot carry them, because the fixup drops every directory
+          # that no linked library needs, so a wrapper sets them.
+          postFixup = ''
+            for binary in $out/bin/lwp $out/bin/lwp-video-helper; do
+              wrapProgram "$binary" \
+                --prefix LD_LIBRARY_PATH : ${lib.makeLibraryPath [ pkgs.wayland pkgs.vulkan-loader pkgs.libGL pkgs.mesa ]} \
+                --prefix XDG_DATA_DIRS : ${lib.makeSearchPathOutput "share" "vulkan/icd.d" pkgs.mesa} \
+                --set LIBVA_DRIVERS_PATH "${pkgs.mesa}/lib/dri"
+            done
+          '';
           doCheck = true;
           meta = {
             description = "GPU-accelerated static and live wallpapers for Wayland";
@@ -64,10 +70,9 @@
           cargoLock.lockFile = ./Cargo.lock;
           buildFeatures = [ "video-dmabuf" ];
           buildType = "releasefat";
-          nativeBuildInputs = with pkgs; [
-            pkg-config
-            clang
-            llvmPackages.libclang
+          nativeBuildInputs = [
+            pkgs.pkg-config
+            pkgs.makeWrapper
           ];
           buildInputs = with pkgs; [
             wayland
@@ -78,15 +83,18 @@
             libva
             dbus
           ];
-          # The daemon loads the wayland client, the Vulkan loader, and the GL
-          # loader when it starts, so their directories have to be in the run
-          # path. The run path of the binary cannot carry them, because the
-          # fixup drops every directory that no linked library needs.
-          runtimeDependencies = [
-            pkgs.wayland
-            pkgs.vulkan-loader
-            pkgs.libGL
-          ];
+          # The daemon loads the wayland client, the Vulkan loader, the GL
+          # loader, and the VA-API driver when it starts. The run path of the
+          # binary cannot carry them, because the fixup drops every directory
+          # that no linked library needs, so a wrapper sets them.
+          postFixup = ''
+            for binary in $out/bin/lwp $out/bin/lwp-video-helper; do
+              wrapProgram "$binary" \
+                --prefix LD_LIBRARY_PATH : ${lib.makeLibraryPath [ pkgs.wayland pkgs.vulkan-loader pkgs.libGL pkgs.mesa ]} \
+                --prefix XDG_DATA_DIRS : ${lib.makeSearchPathOutput "share" "vulkan/icd.d" pkgs.mesa} \
+                --set LIBVA_DRIVERS_PATH "${pkgs.mesa}/lib/dri"
+            done
+          '';
           # bindgen calls libclang directly, so it does not receive the glibc
           # include path that the Nix cc wrapper adds to NIX_CFLAGS_COMPILE.
           LIBCLANG_PATH = "${pkgs.llvmPackages.libclang.lib}/lib";

@@ -69,6 +69,37 @@ The second sampler (`measure.sh`) reported 38.7% combined for VA-API and 97.6%
 for software over the same runs. The split above comes from `cpu.sh`; the
 difference is window and startup variance, not a different code path.
 
+### Decoder helper probe, decode and export only (2026-10-21)
+
+`lwp-video-helper` is the feature-gated probe for the M4 zero-copy path. It
+decodes through VA-API at source resolution, calls `vaExportSurfaceHandle`, and
+closes the exported fds. It does not pass fds over a socket, import into `wgpu`,
+or render yet. The rows below used the release build and shell `time`, not the
+10 s `/proc` sampler.
+
+| Source | Frames | Wall | Decode rate | User | Sys | CPU (unpaced) | CPU per frame | Projected at 30 fps | Helper RSS |
+|---|---|---|---|---|---|---|---|---|---|
+| 1080p | 300 | 0.391 s | 767 fps | 0.06 s | 0.10 s | 39% | 0.53 ms | 1.6% | 84 MB |
+| 4K | 426 | 1.729 s | 246 fps | 0.21 s | 0.31 s | 28% | 1.22 ms | 3.7% | 109 MB |
+
+The `%CPU` column is unpaced: the helper decodes as fast as the GPU allows, so
+it is not playback CPU. The projected column is `CPU per frame * 30` and is not
+a measurement. Import, render, pacing, and the surface release protocol are
+excluded. The 4K row decodes at 3840x2160, while the M3 rows decode 4K to a
+1080p budget, so the two are not directly comparable.
+
+Layout checks:
+
+| Source | Surface | Layers | Luma | Chroma | Modifier |
+|---|---|---|---|---|---|
+| 1080p | 1920x1088 | 2 | R8, offset 0, pitch 2048 | GR88, offset 2621440, pitch 2048 | `0x0200000000201b03` |
+| 4K | 3840x2160 | 2 | R8, offset 0, pitch 3840 | GR88, offset 8847360, pitch 4096 | `0x0200000000201b03` |
+
+Both sources exported one dmabuf object with the same AMD tiled modifier and the
+same R8 plus GR88 layout the renderer already binds. The helper process RSS is
+separate from the daemon and grows with source resolution; the combined memory
+of both processes still needs a measurement.
+
 ### Baseline, RGBA upload (2026-10-20)
 
 These rows use the previous software decoder that converted to RGBA on the CPU

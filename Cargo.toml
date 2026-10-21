@@ -11,14 +11,25 @@ default-run = "lwp"
 name = "lwp"
 path = "src/main.rs"
 
+[[bin]]
+name = "lwp-video-helper"
+path = "src/video_helper.rs"
+required-features = ["video-dmabuf"]
+
+[features]
+default = []
+video-dmabuf = ["dep:ffmpeg-sys-next", "dep:libc"]
+
 [dependencies]
 anyhow = "1"
 bytemuck = { version = "1.25.2", features = ["derive"] }
 calloop = "0.14.5"
 calloop-wayland-source = "0.4.1"
 clap = { version = "4.5", features = ["derive", "env"] }
+ffmpeg-sys-next = { version = "9.0.1", optional = true, default-features = false, features = ["avcodec", "avformat"] }
 image = { version = "0.25.9", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff"] }
 kamadak-exif = "0.6.1"
+libc = { version = "0.2", optional = true }
 nix = { version = "0.31.3", features = ["fs", "signal", "socket", "user"] }
 pollster = "0.4"
 serde = { version = "1", features = ["derive"] }

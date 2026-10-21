@@ -53,8 +53,16 @@
             vulkan-tools
             libGL
             ffmpeg
+            libva
+            mesa
+            llvmPackages.libclang
             clang
           ];
+          LIBCLANG_PATH = "${pkgs.llvmPackages.libclang.lib}/lib";
+          # bindgen calls libclang directly, so it does not receive the glibc
+          # include path that the Nix cc wrapper adds to NIX_CFLAGS_COMPILE.
+          BINDGEN_EXTRA_CLANG_ARGS = "-isystem ${pkgs.glibc.dev}/include";
+          LIBVA_DRIVERS_PATH = "${pkgs.mesa}/lib/dri";
           LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath (
             with pkgs;
             [
@@ -62,6 +70,8 @@
               libxkbcommon
               vulkan-loader
               libGL
+              ffmpeg
+              libva
             ]
           );
         };

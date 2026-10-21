@@ -44,8 +44,8 @@
           postFixup = ''
             for binary in $out/bin/lwp $out/bin/lwp-video-helper; do
               wrapProgram "$binary" \
-                --prefix LD_LIBRARY_PATH : ${lib.makeLibraryPath [ pkgs.wayland pkgs.vulkan-loader pkgs.libGL pkgs.mesa ]} \
-                --prefix XDG_DATA_DIRS : ${lib.makeSearchPathOutput "share" "vulkan/icd.d" pkgs.mesa} \
+                --prefix LD_LIBRARY_PATH : ${pkgs.lib.makeLibraryPath [ pkgs.wayland pkgs.vulkan-loader pkgs.libGL pkgs.mesa ]} \
+                --prefix XDG_DATA_DIRS : ${pkgs.lib.makeSearchPathOutput "share" "vulkan/icd.d" pkgs.mesa} \
                 --set LIBVA_DRIVERS_PATH "${pkgs.mesa}/lib/dri"
             done
           '';
@@ -90,8 +90,8 @@
           postFixup = ''
             for binary in $out/bin/lwp $out/bin/lwp-video-helper; do
               wrapProgram "$binary" \
-                --prefix LD_LIBRARY_PATH : ${lib.makeLibraryPath [ pkgs.wayland pkgs.vulkan-loader pkgs.libGL pkgs.mesa ]} \
-                --prefix XDG_DATA_DIRS : ${lib.makeSearchPathOutput "share" "vulkan/icd.d" pkgs.mesa} \
+                --prefix LD_LIBRARY_PATH : ${pkgs.lib.makeLibraryPath [ pkgs.wayland pkgs.vulkan-loader pkgs.libGL pkgs.mesa ]} \
+                --prefix XDG_DATA_DIRS : ${pkgs.lib.makeSearchPathOutput "share" "vulkan/icd.d" pkgs.mesa} \
                 --set LIBVA_DRIVERS_PATH "${pkgs.mesa}/lib/dri"
             done
           '';

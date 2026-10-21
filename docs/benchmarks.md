@@ -52,14 +52,15 @@ Scripts live in `.void/` and are not part of the repository build.
 | Video paused, 5 s | 0.0% | 0.0% | 138 MB | 0 |
 | Video finished with `--once`, 5 s | 0.0% | 0.0% | 138 MB | 0 |
 | Session locked, 10 s | 0.0% | 0.0% | 93 MB | 0 |
+| About to suspend, 10 s | 0.0% | 0.0% | 93 MB | 0 |
 
 A static wallpaper leaves no timer registered, so the event loop sleeps until
 the next IPC or Wayland event. Paused and finished video behaves the same: the
 decoder process stays resident when paused, and is reaped at EOF with `--once`.
-A locked session stops the decoding the same way: the timer is dropped, the
-helper waits for the next command, and the daemon reports zero wakeups. The
-138 MB figure comes from a process that had displayed a 4K still; a fresh
-daemon that only plays video reports 84 MB.
+A locked session and a machine that is about to suspend stop the decoding the
+same way: the timer is dropped, the helper waits for the next command, and the
+daemon reports zero wakeups. The 138 MB figure comes from a process that had
+displayed a 4K still; a fresh daemon that only plays video reports 84 MB.
 
 ## Video playback
 
@@ -234,6 +235,8 @@ bytes per pixel instead of 4, and the daemon's share drops from about 20% to
 | dmabuf texture reuse | the same fallback at the same 1920x1080 size replaces the imported texture instead of writing into it, so the daemon survives |
 | session lock | setting the logind lock hint pauses the decode: the daemon and the helper drop to 0.0% CPU and 0 wakeups per second, and the timer is removed |
 | session unlock | clearing the hint resumes the playback at the same rate as before |
+| suspend | the logind prepare-for-sleep signal pauses the decode the same way, and waking up resumes it |
+| device loss | destroying the GPU device on purpose rebuilds the device, the surfaces, and the wallpaper in about 450 ms, and the video animates again |
 | clean shutdown | SIGTERM ends the daemon and its decoder child, so no decoder is left running |
 | dmabuf `--once` | playback stops at EOF, the last frame stays on screen, and the helper is reaped with the source |
 | VFR guard | a 40.2 fps average with a 60 fps real rate is refused by the helper path and stays on `ffmpeg` |

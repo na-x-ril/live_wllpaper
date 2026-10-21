@@ -5,6 +5,8 @@
 
 use std::ffi::c_void;
 use std::ptr::NonNull;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(feature = "video-dmabuf")]
 use anyhow::anyhow;
@@ -137,6 +139,9 @@ pub struct Gpu {
     sampler_clamp: wgpu::Sampler,
     adapter_name: String,
     dmabuf: bool,
+    /// Set when the device is lost. Every resource that belongs to it died, so
+    /// the surfaces have to be recreated.
+    lost: Arc<AtomicBool>,
 }
 
 impl Gpu {
@@ -201,6 +206,19 @@ impl Gpu {
             trace: wgpu::Trace::Off,
         }))
         .context("cannot create GPU device")?;
+
+        // A wallpaper daemon should survive a GPU error. The default handler
+        // panics, which would take the whole session down for a mistake in a
+        // single frame.
+        let lost = Arc::new(AtomicBool::new(false));
+        device.on_uncaptured_error(Arc::new(move |error| {
+            tracing::error!("GPU error: {error}");
+        }));
+        let lost_flag = lost.clone();
+        device.set_device_lost_callback(move |reason, message| {
+            tracing::error!("the GPU device was lost: {reason:?} {message}");
+            lost_flag.store(true, Ordering::Relaxed);
+        });
 
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("lwp-image"),
@@ -316,7 +334,22 @@ impl Gpu {
             sampler_clamp,
             adapter_name: format!("{} ({:?})", info.name, info.backend),
             dmabuf,
+            lost,
         })
+    }
+
+    /// True when the device is lost and every resource that belongs to it
+    /// died. The surfaces have to be recreated before the next frame.
+    pub fn lost(&self) -> bool {
+        self.lost.load(Ordering::Relaxed)
+    }
+
+    /// Destroy the device on purpose.
+    ///
+    /// This is how the recovery path is tested: a destroyed device reports
+    /// itself as lost, exactly like a driver reset.
+    pub fn destroy(&self) {
+        self.device.destroy();
     }
 
     pub fn dmabuf_supported(&self) -> bool {

@@ -4,7 +4,7 @@
 //! wgpu device, and all playback state. Clients only send commands over IPC.
 
 mod config;
-mod lock;
+mod session;
 mod store;
 
 use std::cell::RefCell;
@@ -44,7 +44,7 @@ use crate::source::{FrameData, Source, WallpaperSpec};
 use crate::util::paths;
 
 use self::config::{Config, PlaylistConfig};
-use self::lock::{LockState, LockWatcher};
+use self::session::{SessionEvent, SessionState, SessionWatcher};
 use self::store::{Assignment, Store};
 
 const NAMESPACE: &str = "lwp";
@@ -52,6 +52,10 @@ const NAMESPACE: &str = "lwp";
 /// How often a failed present is retried before the output waits for the next
 /// source frame (or the next command) instead of polling.
 const MAX_REDRAW_ATTEMPTS: u32 = 5;
+
+/// How many consecutive draw errors mean that the GPU device is broken. The
+/// device is rebuilt when the count is reached.
+const MAX_DRAW_ERRORS: u32 = 5;
 
 pub fn run(_foreground: bool) -> Result<()> {
     let runtime = paths::runtime_dir();
@@ -113,7 +117,12 @@ pub fn run(_foreground: bool) -> Result<()> {
         playlists: HashMap::new(),
         started: Instant::now(),
         socket: socket_path.display().to_string(),
-        locked: false,
+        session: SessionState::default(),
+        fault_device_loss: std::env::var("LWP_FAULT_DEVICE_LOSS")
+            .ok()
+            .and_then(|value| value.parse().ok()),
+        frames_drawn: 0,
+        draw_errors: 0,
     };
     app.apply_settings();
 
@@ -171,23 +180,24 @@ pub fn run(_foreground: bool) -> Result<()> {
             .map_err(|err| anyhow!("cannot watch the animation channel: {err}"))?;
     }
 
-    // The session lock stops the decoding. The watcher is optional: a
-    // session that logind does not know about simply keeps playing.
-    let (lock_tx, lock_rx) = channel::<LockState>();
-    let _lock_watcher = match LockWatcher::spawn(lock_tx) {
+    // The session lock and the suspend signal stop the decoding. The watcher
+    // is optional: a session that logind does not know about simply keeps
+    // playing.
+    let (session_tx, session_rx) = channel::<SessionEvent>();
+    let _session_watcher = match SessionWatcher::spawn(session_tx) {
         Ok(watcher) => Some(watcher),
         Err(err) => {
-            tracing::debug!("cannot watch the session lock: {err:#}");
+            tracing::debug!("cannot watch the session state: {err:#}");
             None
         }
     };
     handle
-        .insert_source(lock_rx, |event, _, app| {
+        .insert_source(session_rx, |event, _, app| {
             if let ChannelEvent::Msg(state) = event {
-                app.set_locked(state);
+                app.set_session_state(state);
             }
         })
-        .map_err(|err| anyhow!("cannot watch the lock channel: {err}"))?;
+        .map_err(|err| anyhow!("cannot watch the session channel: {err}"))?;
 
     // A clean shutdown matters. The decoders are child processes, and an
     // abrupt exit would leave them running on their own.
@@ -271,8 +281,18 @@ pub struct App {
     playlists: HashMap<String, PlaylistState>,
     started: Instant,
     socket: String,
-    /// The session is locked, so nothing is decoded.
-    locked: bool,
+    /// The session is locked or the machine is about to suspend, so nothing
+    /// is decoded.
+    session: SessionState,
+    /// The frame after which the GPU device is destroyed on purpose. This
+    /// exists to test the recovery path.
+    fault_device_loss: Option<u32>,
+    /// The number of frames drawn since the daemon started.
+    frames_drawn: u32,
+    /// The number of consecutive frames that could not be drawn. A broken
+    /// device reports the failure here, because a lost device never reaches
+    /// the point where the driver reports it.
+    draw_errors: u32,
 }
 
 struct OutputEntry {
@@ -767,6 +787,64 @@ impl App {
         }
     }
 
+    /// Rebuild the GPU after a device loss.
+    ///
+    /// The device takes the surfaces and the textures with it, so every output
+    /// gets a new surface and every wallpaper is applied again. The sources
+    /// are reopened, which also restarts the decoder helper.
+    fn recover_gpu(&mut self) {
+        tracing::error!("the GPU device was lost, recreating it");
+        self.draw_errors = 0;
+        self.gpu = None;
+        for entry in self.outputs.values_mut() {
+            entry.gpu = None;
+        }
+
+        let gpu = match Gpu::new(&self.conn) {
+            Ok(gpu) => gpu,
+            Err(err) => {
+                tracing::error!("cannot recreate the GPU device: {err:#}");
+                return;
+            }
+        };
+
+        let mut restored = Vec::new();
+        for (id, entry) in self.outputs.iter_mut() {
+            let Some(surface) = entry.surface.clone() else {
+                continue;
+            };
+            let (width, height) = entry.size;
+            if width == 0 || height == 0 {
+                continue;
+            }
+            match gpu.attach(&self.conn, &surface, width, height) {
+                Ok(created) => {
+                    entry.gpu = Some(created);
+                    restored.push(*id);
+                }
+                Err(err) => {
+                    tracing::error!("cannot recreate the GPU surface for output {id}: {err:#}");
+                }
+            }
+        }
+        self.gpu = Some(gpu);
+
+        for id in restored {
+            let spec = self
+                .outputs
+                .get(&id)
+                .and_then(|entry| entry.wallpaper.as_ref())
+                .map(|wallpaper| wallpaper.spec.clone());
+            let Some(spec) = spec else {
+                continue;
+            };
+            if let Err(err) = self.apply_spec(id, spec, Transition::None, false) {
+                tracing::error!("cannot restore the wallpaper on output {id}: {err:#}");
+            }
+        }
+        self.schedule_animation();
+    }
+
     /// Draw one output if a new source frame or a transition step is due.
     ///
     /// Pacing is timer driven: `next_deadline` computes the next wakeup and
@@ -774,6 +852,14 @@ impl App {
     /// a wakeup source, because wlroots compositors acknowledge them right
     /// away and that turns into a busy loop.
     fn tick(&mut self, id: u64) {
+        // A lost device takes every texture and surface with it. The outputs
+        // have to be rebuilt before anything can be drawn. A broken device
+        // also fails the draw, and a lost device never gets far enough for
+        // the driver to report it, so the failures count as well.
+        if self.gpu.as_ref().is_some_and(Gpu::lost) || self.draw_errors >= MAX_DRAW_ERRORS {
+            self.recover_gpu();
+            return;
+        }
         let Some(gpu) = self.gpu.as_ref() else {
             return;
         };
@@ -804,7 +890,7 @@ impl App {
                 }
             } else if wallpaper.source.is_animated()
                 && wallpaper.playing
-                && !self.locked
+                && !self.session.paused()
                 && now >= wallpaper.next_at
             {
                 match wallpaper.source.advance() {
@@ -870,10 +956,17 @@ impl App {
 
             if draw {
                 tracing::trace!("present output {id} mix={mix}");
-                let presented = surface.draw(gpu, mix).unwrap_or_else(|err| {
-                    tracing::warn!("draw failed on output {id}: {err:#}");
-                    false
-                });
+                let presented = match surface.draw(gpu, mix) {
+                    Ok(presented) => {
+                        self.draw_errors = 0;
+                        presented
+                    }
+                    Err(err) => {
+                        tracing::warn!("draw failed on output {id}: {err:#}");
+                        self.draw_errors += 1;
+                        false
+                    }
+                };
                 if presented {
                     wallpaper.redraw_attempts = 0;
                 } else {
@@ -889,6 +982,10 @@ impl App {
                     }
                 }
             }
+        }
+
+        if draw {
+            fault_check(&mut self.fault_device_loss, &mut self.frames_drawn, gpu);
         }
 
         if let Some(spec) = fallback {
@@ -916,7 +1013,8 @@ impl App {
                 now + Duration::from_millis(16)
             } else if wallpaper.needs_redraw {
                 now + Duration::from_millis(10)
-            } else if wallpaper.source.is_animated() && wallpaper.playing && !self.locked {
+            } else if wallpaper.source.is_animated() && wallpaper.playing && !self.session.paused()
+            {
                 wallpaper.next_at
             } else {
                 continue;
@@ -942,21 +1040,20 @@ impl App {
         let _ = self.anim_tx.send(());
     }
 
-    /// Pause or resume the playback because the session lock changed.
+    /// Pause or resume the playback because the session state changed.
     ///
-    /// A locked session decodes nothing: the wallpaper keeps the last frame
-    /// and the helper waits for the next command. The timer is dropped while
-    /// locked, so the daemon sleeps like it does for a static wallpaper.
-    fn set_locked(&mut self, state: LockState) {
-        let locked = state == LockState::Locked;
-        if self.locked == locked {
+    /// A locked session and a machine that is about to suspend decode
+    /// nothing: the wallpaper keeps the last frame and the helper waits for
+    /// the next command. The timer is dropped while paused, so the daemon
+    /// sleeps like it does for a static wallpaper.
+    fn set_session_state(&mut self, event: SessionEvent) {
+        if !self.session.apply(event) {
             return;
         }
-        self.locked = locked;
-        if locked {
-            tracing::info!("session locked, playback is paused");
+        if self.session.paused() {
+            tracing::info!("session paused, playback is stopped");
         } else {
-            tracing::info!("session unlocked, playback resumes");
+            tracing::info!("session resumed, playback continues");
         }
         // Re-arm or drop the animation timer.
         self.schedule_animation();
@@ -1435,6 +1532,22 @@ impl App {
             tracing::error!("cannot recreate layer surface: {err:#}");
         }
         self.schedule_animation();
+    }
+}
+
+/// Destroy the device once, to exercise the recovery path.
+///
+/// The frame count comes from `LWP_FAULT_DEVICE_LOSS`, so the recovery can be
+/// tested on a machine without a way to reset the GPU.
+fn fault_check(fault: &mut Option<u32>, frames: &mut u32, gpu: &Gpu) {
+    let Some(at) = *fault else {
+        return;
+    };
+    *frames += 1;
+    if *frames == at {
+        *fault = None;
+        tracing::warn!("destroying the GPU device on purpose");
+        gpu.destroy();
     }
 }
 

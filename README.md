@@ -157,7 +157,11 @@ and driver: an unsupported profile falls back to software in `auto` mode.
 
 The daemon watches the session lock through logind. A locked session stops the
 decoding, drops the timer, and leaves the last frame on screen, so a locked
-laptop burns no CPU. Unlocking resumes the playback where it stopped.
+laptop burns no CPU. Unlocking resumes the playback where it stopped. The
+machine going to sleep does the same.
+
+If the GPU device is lost, the daemon rebuilds it, the surfaces, and the
+wallpaper, and the playback continues.
 
 ## Repository rules
 

@@ -1,8 +1,9 @@
-//! Watch the login1 session for lock hints.
+//! Watch the session state through logind.
 //!
-//! The daemon stops decoding video while the session is locked. Wayland has
-//! no standard way to tell a client that the screen is locked, so the state
-//! comes from logind over the system bus.
+//! The daemon stops decoding video while the session is locked and while the
+//! machine is about to suspend. Wayland has no standard way to tell a client
+//! that the screen is locked, so the state comes from logind over the system
+//! bus.
 //!
 //! The watcher runs in its own thread because the D-Bus connection blocks.
 //! It posts every change over a channel and keeps the connection alive for
@@ -36,38 +37,65 @@ const LOCK_PROPERTIES: [&str; 2] = ["LockedHint", "LockHint"];
 /// How long the watcher waits for a message before it checks the stop flag.
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
 
-/// The lock state of the session.
+/// A change of the session state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LockState {
-    /// The session is locked. The daemon must not decode.
-    Locked,
-    /// The session is unlocked.
-    Unlocked,
+pub enum SessionEvent {
+    /// The session is locked or unlocked.
+    Locked(bool),
+    /// The machine is about to suspend, or it woke up.
+    Sleeping(bool),
 }
 
-/// Watch the session lock and report every change.
-pub struct LockWatcher {
+/// What the session is doing.
+///
+/// A locked session and a machine that is about to suspend both stop the
+/// decoding. The two causes are tracked apart, because a session can be
+/// locked while the machine suspends.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SessionState {
+    locked: bool,
+    sleeping: bool,
+}
+
+impl SessionState {
+    /// Apply a change and report whether the playback state changed.
+    pub fn apply(&mut self, event: SessionEvent) -> bool {
+        let before = self.paused();
+        match event {
+            SessionEvent::Locked(locked) => self.locked = locked,
+            SessionEvent::Sleeping(sleeping) => self.sleeping = sleeping,
+        }
+        before != self.paused()
+    }
+
+    /// True when nothing may be decoded.
+    pub fn paused(&self) -> bool {
+        self.locked || self.sleeping
+    }
+}
+
+/// Watch the session state and report every change.
+pub struct SessionWatcher {
     stop: Arc<AtomicBool>,
     handle: Option<thread::JoinHandle<()>>,
 }
 
-impl LockWatcher {
+impl SessionWatcher {
     /// Start the watcher.
     ///
     /// The error is not fatal for the daemon: a session that cannot be found
-    /// simply means the lock state stays unknown and the daemon keeps
-    /// playing.
-    pub fn spawn(sender: Sender<LockState>) -> Result<Self> {
+    /// simply means the state stays unknown and the daemon keeps playing.
+    pub fn spawn(sender: Sender<SessionEvent>) -> Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = stop.clone();
         let handle = thread::Builder::new()
-            .name("lwp-lock".to_string())
+            .name("lwp-session".to_string())
             .spawn(move || {
                 if let Err(err) = watch(&sender, &thread_stop) {
-                    tracing::debug!("session lock watch stopped: {err:#}");
+                    tracing::debug!("session watch stopped: {err:#}");
                 }
             })
-            .context("cannot start the session lock thread")?;
+            .context("cannot start the session thread")?;
         Ok(Self {
             stop,
             handle: Some(handle),
@@ -75,7 +103,7 @@ impl LockWatcher {
     }
 }
 
-impl Drop for LockWatcher {
+impl Drop for SessionWatcher {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(handle) = self.handle.take() {
@@ -84,21 +112,21 @@ impl Drop for LockWatcher {
     }
 }
 
-/// Connect to logind and report the lock state until the watcher is stopped.
-fn watch(sender: &Sender<LockState>, stop: &AtomicBool) -> Result<()> {
+/// Connect to logind and report the session state until the watcher is stopped.
+fn watch(sender: &Sender<SessionEvent>, stop: &AtomicBool) -> Result<()> {
     let connection = Connection::new_system().context("cannot connect to the system bus")?;
     let path = session_path(&connection)?;
 
-    let state = lock_state(&connection, &path)?;
-    tracing::debug!("session lock state: {state:?}");
-    if sender.send(state).is_err() {
+    let locked = lock_state(&connection, &path)?;
+    tracing::debug!("session lock state: {locked:?}");
+    if sender.send(SessionEvent::Locked(locked)).is_err() {
         return Ok(());
     }
 
     // The match rule has no path, because logind encodes the path of a
     // session. The callback filters on the path of the message.
     let rule = MatchRule::new_signal(PROPERTIES_INTERFACE, "PropertiesChanged");
-    let sender = sender.clone();
+    let lock_sender = sender.clone();
     let my_path = path.clone();
     connection
         .add_match(
@@ -113,14 +141,30 @@ fn watch(sender: &Sender<LockState>, stop: &AtomicBool) -> Result<()> {
                     message.path().map(|path| path.to_string())
                 );
                 if is_mine && args.0 == SESSION_INTERFACE {
-                    if let Some(state) = changed_state(&args.1) {
-                        let _ = sender.send(state);
+                    if let Some(locked) = changed_lock_state(&args.1) {
+                        let _ = lock_sender.send(SessionEvent::Locked(locked));
                     }
                 }
                 true
             },
         )
         .context("cannot watch the session lock")?;
+
+    // The suspend signal comes from the manager.
+    let rule = MatchRule::new_signal(MANAGER_INTERFACE, "PrepareForSleep");
+    let sender = sender.clone();
+    connection
+        .add_match(rule, move |args: (bool,), _, message| {
+            let is_manager = match message.path() {
+                Some(path) => path == MANAGER_PATH,
+                None => false,
+            };
+            if is_manager {
+                let _ = sender.send(SessionEvent::Sleeping(args.0));
+            }
+            true
+        })
+        .context("cannot watch the suspend signal")?;
 
     // The blocking connection only dispatches signals while it processes
     // messages, so the loop has to call `process` instead of sleeping.
@@ -131,23 +175,23 @@ fn watch(sender: &Sender<LockState>, stop: &AtomicBool) -> Result<()> {
 }
 
 /// The lock state from a changed property set.
-fn changed_state(changed: &PropMap) -> Option<LockState> {
+fn changed_lock_state(changed: &PropMap) -> Option<bool> {
     for name in LOCK_PROPERTIES {
         if let Some(value) = changed.get(name) {
             let value: &Variant<Box<dyn RefArg>> = value;
-            return Some(state_from_bool(value.0.as_i64().unwrap_or(0) != 0));
+            return Some(value.0.as_i64().unwrap_or(0) != 0);
         }
     }
     None
 }
 
 /// The lock state of a session, read from its properties.
-fn lock_state(connection: &Connection, path: &str) -> Result<LockState> {
+fn lock_state(connection: &Connection, path: &str) -> Result<bool> {
     for name in LOCK_PROPERTIES {
         let Ok(value) = property(connection, path, SESSION_INTERFACE, name) else {
             continue;
         };
-        return Ok(state_from_bool(value.0.as_i64().unwrap_or(0) != 0));
+        return Ok(value.0.as_i64().unwrap_or(0) != 0);
     }
     bail!("the login1 session has no lock hint property")
 }
@@ -164,14 +208,6 @@ fn property(
         .method_call(PROPERTIES_INTERFACE, "Get", (interface, name))
         .with_context(|| format!("cannot read {interface}.{name}"))?;
     Ok(value)
-}
-
-fn state_from_bool(locked: bool) -> LockState {
-    if locked {
-        LockState::Locked
-    } else {
-        LockState::Unlocked
-    }
 }
 
 /// The object path of the session that belongs to this process.
@@ -219,26 +255,43 @@ mod tests {
 
     #[test]
     fn reads_the_lock_hint_from_changed_properties() {
+        assert_eq!(changed_lock_state(&changed("LockedHint", true)), Some(true));
         assert_eq!(
-            changed_state(&changed("LockedHint", true)),
-            Some(LockState::Locked)
-        );
-        assert_eq!(
-            changed_state(&changed("LockedHint", false)),
-            Some(LockState::Unlocked)
+            changed_lock_state(&changed("LockedHint", false)),
+            Some(false)
         );
     }
 
     #[test]
     fn reads_the_old_property_name() {
-        assert_eq!(
-            changed_state(&changed("LockHint", true)),
-            Some(LockState::Locked)
-        );
+        assert_eq!(changed_lock_state(&changed("LockHint", true)), Some(true));
     }
 
     #[test]
     fn ignores_other_properties() {
-        assert_eq!(changed_state(&changed("IdleHint", true)), None);
+        assert_eq!(changed_lock_state(&changed("IdleHint", true)), None);
+    }
+
+    #[test]
+    fn the_session_state_pauses_the_playback() {
+        let mut state = SessionState::default();
+        assert!(!state.paused());
+
+        // Locking stops the playback.
+        assert!(state.apply(SessionEvent::Locked(true)));
+        assert!(state.paused());
+        // The same event again changes nothing.
+        assert!(!state.apply(SessionEvent::Locked(true)));
+
+        // Suspending while the session is locked changes nothing.
+        assert!(!state.apply(SessionEvent::Sleeping(true)));
+        assert!(state.paused());
+        // Unlocking does not resume a machine that is about to suspend.
+        assert!(!state.apply(SessionEvent::Locked(false)));
+        assert!(state.paused());
+
+        // Waking up resumes the playback.
+        assert!(state.apply(SessionEvent::Sleeping(false)));
+        assert!(!state.paused());
     }
 }

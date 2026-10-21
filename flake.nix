@@ -117,6 +117,32 @@
         };
       });
 
+      # The NixOS and Home Manager modules. They share the options and the
+      # systemd unit, and differ only in where the configuration file goes.
+      # The default module runs the plain package, the lwp-dmabuf one runs
+      # the package with the zero-copy video path.
+      nixosModules = forAllSystems (system: {
+        default = { lib, ... }: {
+          imports = [ ./nix/nixos-module.nix ];
+          programs.lwp.package = lib.mkDefault self.packages.${system}.default;
+        };
+        lwp-dmabuf = { lib, ... }: {
+          imports = [ ./nix/nixos-module.nix ];
+          programs.lwp.package = lib.mkDefault self.packages.${system}.lwp-dmabuf;
+        };
+      });
+
+      homeManagerModules = forAllSystems (system: {
+        default = { lib, ... }: {
+          imports = [ ./nix/home-module.nix ];
+          programs.lwp.package = lib.mkDefault self.packages.${system}.default;
+        };
+        lwp-dmabuf = { lib, ... }: {
+          imports = [ ./nix/home-module.nix ];
+          programs.lwp.package = lib.mkDefault self.packages.${system}.lwp-dmabuf;
+        };
+      });
+
       formatter = forAllSystems (pkgs: pkgs.nixfmt);
     };
 }

@@ -134,8 +134,17 @@ impl PlaylistConfig {
 }
 
 impl Config {
+    /// The configuration file the daemon reads.
+    ///
+    /// `LWP_CONFIG` overrides the default location. A system-wide
+    /// configuration is the reason: a packaged daemon has no way to know
+    /// where a per-user file would be.
     pub fn path() -> PathBuf {
-        paths::config_dir().join("config.toml")
+        Self::path_from(std::env::var_os("LWP_CONFIG").map(PathBuf::from))
+    }
+
+    fn path_from(override_path: Option<PathBuf>) -> PathBuf {
+        override_path.unwrap_or_else(|| paths::config_dir().join("config.toml"))
     }
 
     pub fn load(path: &Path) -> Result<Self> {
@@ -185,6 +194,18 @@ mod tests {
         assert_eq!(parse_duration("1h"), Some(Duration::from_secs(3600)));
         assert_eq!(parse_duration("45"), Some(Duration::from_secs(45)));
         assert_eq!(parse_duration("nope"), None);
+    }
+
+    #[test]
+    fn the_config_path_can_be_overridden() {
+        assert_eq!(
+            Config::path_from(Some(PathBuf::from("/etc/lwp/config.toml"))),
+            PathBuf::from("/etc/lwp/config.toml")
+        );
+        assert_eq!(
+            Config::path_from(None),
+            paths::config_dir().join("config.toml")
+        );
     }
 
     #[test]

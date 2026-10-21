@@ -82,6 +82,45 @@ The zero-copy path needs a VA-API driver at runtime. On Mesa that is the
 `radeonsi`, `i965` or `iris` driver, and the `LIBVA_DRIVER_NAME` environment
 variable can select it.
 
+### NixOS and Home Manager modules
+
+The flake ships modules for both. They set up the systemd user service and
+generate the configuration file.
+
+```nix
+{
+  inputs.lwp.url = "github:you/lwp";
+
+  # NixOS
+  imports = [ inputs.lwp.nixosModules.default ];
+  programs.lwp = {
+    enable = true;
+    config = {
+      daemon.default_fps = 30;
+      rule = [ { source = "/home/user/pictures/forest.png"; fit = "cover"; } ];
+    };
+  };
+}
+```
+
+```nix
+# Home Manager
+imports = [ inputs.lwp.homeManagerModules.default ];
+programs.lwp = {
+  enable = true;
+  config.daemon.default_fps = 30;
+};
+```
+
+Use `nixosModules.lwp-dmabuf` or `homeManagerModules.lwp-dmabuf` for the
+zero-copy package. The module writes the configuration to
+`~/.config/lwp/config.toml` under Home Manager, and to
+`/etc/lwp/config.toml` under NixOS. The daemon reads the second one through
+the `LWP_CONFIG` environment variable, which the module sets.
+
+The `waylandDisplay` option names the Wayland display when the session
+environment does not carry it.
+
 ## Usage
 
 ```bash

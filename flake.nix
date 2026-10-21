@@ -129,27 +129,31 @@
       # systemd unit, and differ only in where the configuration file goes.
       # The default module runs the plain package, the lwp-dmabuf one runs
       # the package with the zero-copy video path.
-      nixosModules = forAllSystems (system: {
-        default = { lib, ... }: {
+      nixosModules = {
+        default = { lib, pkgs, ... }: {
           imports = [ ./nix/nixos-module.nix ];
-          programs.lwp.package = lib.mkDefault self.packages.${system}.default;
+          programs.lwp.package = lib.mkDefault
+            self.packages.${pkgs.stdenv.hostPlatform.system}.default;
         };
-        lwp-dmabuf = { lib, ... }: {
+        lwp-dmabuf = { lib, pkgs, ... }: {
           imports = [ ./nix/nixos-module.nix ];
-          programs.lwp.package = lib.mkDefault self.packages.${system}.lwp-dmabuf;
+          programs.lwp.package = lib.mkDefault
+            self.packages.${pkgs.stdenv.hostPlatform.system}.lwp-dmabuf;
         };
-      });
+      };
 
-      homeManagerModules = forAllSystems (system: {
-        default = { lib, ... }: {
+      homeManagerModules = {
+        default = { lib, pkgs, ... }: {
           imports = [ ./nix/home-module.nix ];
-          programs.lwp.package = lib.mkDefault self.packages.${system}.default;
+          programs.lwp.package = lib.mkDefault
+            self.packages.${pkgs.stdenv.hostPlatform.system}.default;
         };
-        lwp-dmabuf = { lib, ... }: {
+        lwp-dmabuf = { lib, pkgs, ... }: {
           imports = [ ./nix/home-module.nix ];
-          programs.lwp.package = lib.mkDefault self.packages.${system}.lwp-dmabuf;
+          programs.lwp.package = lib.mkDefault
+            self.packages.${pkgs.stdenv.hostPlatform.system}.lwp-dmabuf;
         };
-      });
+      };
 
       formatter = forAllSystems (pkgs: pkgs.nixfmt);
     };

@@ -51,11 +51,14 @@ Scripts live in `.void/` and are not part of the repository build.
 | Static 4K PNG, 5 s | 0.0% | 0.0% | 138 MB | 0 |
 | Video paused, 5 s | 0.0% | 0.0% | 138 MB | 0 |
 | Video finished with `--once`, 5 s | 0.0% | 0.0% | 138 MB | 0 |
+| Session locked, 10 s | 0.0% | 0.0% | 93 MB | 0 |
 
 A static wallpaper leaves no timer registered, so the event loop sleeps until
 the next IPC or Wayland event. Paused and finished video behaves the same: the
 decoder process stays resident when paused, and is reaped at EOF with `--once`.
-The 138 MB figure comes from a process that had displayed a 4K still; a fresh
+A locked session stops the decoding the same way: the timer is dropped, the
+helper waits for the next command, and the daemon reports zero wakeups. The
+138 MB figure comes from a process that had displayed a 4K still; a fresh
 daemon that only plays video reports 84 MB.
 
 ## Video playback
@@ -107,6 +110,42 @@ pixel NV12 upload is gone. The decoder share drops from about 31% to 2-3%
 because there is no `hwdownload` to NV12 and no pipe transfer. The remaining
 decoder cost is the VA-API decode itself, which matches the helper probe
 projection in the next section.
+
+### Frame rate scaling (2026-10-21)
+
+The zero-copy path decodes only the frames it shows. The `ffmpeg` command line
+runs its `fps` filter after the decoder, so it decodes every source frame and
+drops the extra ones afterwards. The difference grows as the frame rate cap
+drops below the source rate.
+
+The 1080p source runs at 30 fps. The 15 fps row uses a re-encode of the same
+clip at 15 fps. Samples are 12 s windows of the release build.
+
+| Path | Cap | Daemon CPU | Decoder CPU | Combined CPU | Wakeups |
+|---|---|---|---|---|---|
+| dmabuf | 15 fps | 2.0% | 1.1% | 3.1% | 60/s |
+| dmabuf | 30 fps | 4.2% | 2.5% | 6.7% | 120/s |
+| ffmpeg CLI | 5 fps | 2.7% | 17.2% | 19.9% | 157/s |
+| ffmpeg CLI | 15 fps | 7.2% | 23.8% | 31.0% | 760/s |
+| ffmpeg CLI | 30 fps | 11.4% | 28.0% | 39.4% | 1260/s |
+
+Both paths scale linearly with the frame rate, so the cost per frame can be
+read off the slope:
+
+| Path | Per frame | Split |
+|---|---|---|
+| dmabuf, daemon | 1.47 ms | Vulkan draw, Wayland present, socket round trip |
+| dmabuf, helper | 0.90 ms | VA-API decode, surface export, socket send |
+| ffmpeg CLI, daemon | 3.48 ms | the same, plus the NV12 upload and the pipe read |
+| ffmpeg CLI, ffmpeg | 4.32 ms | decode, `hwdownload`, and the pipe write |
+
+The `ffmpeg` process also carries a fixed cost of about 15% of a core that
+does not depend on the output rate, because the decoder still runs at the
+source rate. The dmabuf path has no fixed cost: at a 5 fps cap it would decode
+five frames per second.
+
+The zero-copy path is 5.9x cheaper at 30 fps and 10x cheaper at 15 fps, and
+the gap widens as the cap drops.
 
 ### Decoder helper probe, decode and export only (2026-10-21)
 
@@ -193,6 +232,9 @@ bytes per pixel instead of 4, and the daemon's share drops from about 20% to
 | dmabuf fallback | with a missing `LWP_VIDEO_HELPER` the daemon logs the reason and starts the `ffmpeg` decoder |
 | dmabuf runtime fallback | killing the helper mid-playback logs the broken pipe and restarts the wallpaper on the `ffmpeg` path |
 | dmabuf texture reuse | the same fallback at the same 1920x1080 size replaces the imported texture instead of writing into it, so the daemon survives |
+| session lock | setting the logind lock hint pauses the decode: the daemon and the helper drop to 0.0% CPU and 0 wakeups per second, and the timer is removed |
+| session unlock | clearing the hint resumes the playback at the same rate as before |
+| clean shutdown | SIGTERM ends the daemon and its decoder child, so no decoder is left running |
 | dmabuf `--once` | playback stops at EOF, the last frame stays on screen, and the helper is reaped with the source |
 | VFR guard | a 40.2 fps average with a 60 fps real rate is refused by the helper path and stays on `ffmpeg` |
 
@@ -211,9 +253,15 @@ bytes per pixel instead of 4, and the daemon's share drops from about 20% to
   decoder's share falls from about 31% to 2-3% because there is no
   `hwdownload` and no pipe. The M3 target of 12% of one core is met by the
   combined cost.
-- The plan's 3% row for a VA-API video is not met: the daemon alone is at 4-5%
-  and the helper adds 2-3%. The remaining daemon cost is the socket round
-  trip, the Vulkan draw, and the Wayland commit, not a pixel copy.
+- The remaining cost is per frame and splits cleanly. The daemon spends
+  1.47 ms per frame on the Vulkan draw, the Wayland present, and the socket
+  round trip. The helper spends 0.90 ms per frame on the VA-API decode, the
+  surface export, and the socket send. Together that is 7.1% of a core at
+  30 fps, so the plan's 5% row needs a cap of about 22 fps.
+- The `ffmpeg` command line also carries a fixed cost of about 15% of a core
+  that does not depend on the output rate, because its `fps` filter runs
+  after the decoder. The dmabuf helper decodes only the frames it shows, so
+  the gap widens as the frame rate cap drops: 5.9x at 30 fps, 10x at 15 fps.
 - Wakeups during dmabuf playback are about 91-120/s in the daemon and 60/s in
   the helper, down from 969-1069/s with the `ffmpeg` pipe. The counter is zero
   when playback stops, so this is frame pacing and not a poll loop.

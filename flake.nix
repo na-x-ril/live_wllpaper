@@ -28,6 +28,7 @@
             libxkbcommon
             vulkan-loader
             libGL
+            dbus
           ];
           doCheck = true;
           meta = {
@@ -61,6 +62,7 @@
             libGL
             ffmpeg
             libva
+            dbus
           ];
           # bindgen calls libclang directly, so it does not receive the glibc
           # include path that the Nix cc wrapper adds to NIX_CFLAGS_COMPILE.
@@ -95,6 +97,7 @@
             ffmpeg
             libva
             mesa
+            dbus
             llvmPackages.libclang
             clang
           ];

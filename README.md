@@ -140,7 +140,6 @@ Video is decoded at up to 1920x1080 by default and scaled on the GPU. Both
 backends send NV12 frames over the pipe, so the daemon uploads 1.5 bytes per
 pixel and the shader does the YUV to RGB conversion. Raise the decode budget in
 the config when the output is 4K and the CPU or GPU can afford it:
-
 ```toml
 [daemon]
 video_max_width = 1920
@@ -155,6 +154,10 @@ video_hwaccel = "auto"
 `lwp doctor` reports whether the installed ffmpeg advertises VA-API and whether
 a `/dev/dri/renderD*` node exists. Hardware decode still depends on the codec
 and driver: an unsupported profile falls back to software in `auto` mode.
+
+The daemon watches the session lock through logind. A locked session stops the
+decoding, drops the timer, and leaves the last frame on screen, so a locked
+laptop burns no CPU. Unlocking resumes the playback where it stopped.
 
 ## Repository rules
 

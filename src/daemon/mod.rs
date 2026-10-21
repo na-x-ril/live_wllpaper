@@ -4,6 +4,7 @@
 //! wgpu device, and all playback state. Clients only send commands over IPC.
 
 mod config;
+mod lock;
 mod store;
 
 use std::cell::RefCell;
@@ -43,6 +44,7 @@ use crate::source::{FrameData, Source, WallpaperSpec};
 use crate::util::paths;
 
 use self::config::{Config, PlaylistConfig};
+use self::lock::{LockState, LockWatcher};
 use self::store::{Assignment, Store};
 
 const NAMESPACE: &str = "lwp";
@@ -111,6 +113,7 @@ pub fn run(_foreground: bool) -> Result<()> {
         playlists: HashMap::new(),
         started: Instant::now(),
         socket: socket_path.display().to_string(),
+        locked: false,
     };
     app.apply_settings();
 
@@ -167,6 +170,40 @@ pub fn run(_foreground: bool) -> Result<()> {
             })
             .map_err(|err| anyhow!("cannot watch the animation channel: {err}"))?;
     }
+
+    // The session lock stops the decoding. The watcher is optional: a
+    // session that logind does not know about simply keeps playing.
+    let (lock_tx, lock_rx) = channel::<LockState>();
+    let _lock_watcher = match LockWatcher::spawn(lock_tx) {
+        Ok(watcher) => Some(watcher),
+        Err(err) => {
+            tracing::debug!("cannot watch the session lock: {err:#}");
+            None
+        }
+    };
+    handle
+        .insert_source(lock_rx, |event, _, app| {
+            if let ChannelEvent::Msg(state) = event {
+                app.set_locked(state);
+            }
+        })
+        .map_err(|err| anyhow!("cannot watch the lock channel: {err}"))?;
+
+    // A clean shutdown matters. The decoders are child processes, and an
+    // abrupt exit would leave them running on their own.
+    let signals = calloop::signals::Signals::new(&[
+        calloop::signals::Signal::SIGTERM,
+        calloop::signals::Signal::SIGINT,
+    ])
+    .map_err(|err| anyhow!("cannot watch the termination signals: {err}"))?;
+    let stop = event_loop.get_signal();
+    handle
+        .insert_source(signals, move |event, _, _| {
+            tracing::info!("received {:?}, shutting down", event.signal());
+            stop.stop();
+            stop.wakeup();
+        })
+        .map_err(|err| anyhow!("cannot watch the termination signals: {err}"))?;
 
     if let Some((name, interval)) = app.rotation_schedule() {
         let timer = Timer::from_duration(interval);
@@ -234,6 +271,8 @@ pub struct App {
     playlists: HashMap<String, PlaylistState>,
     started: Instant,
     socket: String,
+    /// The session is locked, so nothing is decoded.
+    locked: bool,
 }
 
 struct OutputEntry {
@@ -765,6 +804,7 @@ impl App {
                 }
             } else if wallpaper.source.is_animated()
                 && wallpaper.playing
+                && !self.locked
                 && now >= wallpaper.next_at
             {
                 match wallpaper.source.advance() {
@@ -876,7 +916,7 @@ impl App {
                 now + Duration::from_millis(16)
             } else if wallpaper.needs_redraw {
                 now + Duration::from_millis(10)
-            } else if wallpaper.source.is_animated() && wallpaper.playing {
+            } else if wallpaper.source.is_animated() && wallpaper.playing && !self.locked {
                 wallpaper.next_at
             } else {
                 continue;
@@ -900,6 +940,26 @@ impl App {
     /// idempotent: the receiver replaces the registered timer.
     fn schedule_animation(&self) {
         let _ = self.anim_tx.send(());
+    }
+
+    /// Pause or resume the playback because the session lock changed.
+    ///
+    /// A locked session decodes nothing: the wallpaper keeps the last frame
+    /// and the helper waits for the next command. The timer is dropped while
+    /// locked, so the daemon sleeps like it does for a static wallpaper.
+    fn set_locked(&mut self, state: LockState) {
+        let locked = state == LockState::Locked;
+        if self.locked == locked {
+            return;
+        }
+        self.locked = locked;
+        if locked {
+            tracing::info!("session locked, playback is paused");
+        } else {
+            tracing::info!("session unlocked, playback resumes");
+        }
+        // Re-arm or drop the animation timer.
+        self.schedule_animation();
     }
 
     fn clear_output(&mut self, id: u64) {

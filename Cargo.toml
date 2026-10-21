@@ -23,9 +23,10 @@ video-dmabuf = ["dep:ffmpeg-sys-next", "dep:libc"]
 [dependencies]
 anyhow = "1"
 bytemuck = { version = "1.25.2", features = ["derive"] }
-calloop = "0.14.5"
+calloop = { version = "0.14.5", features = ["signals"] }
 calloop-wayland-source = "0.4.1"
 clap = { version = "4.5", features = ["derive", "env"] }
+dbus = "0.9"
 ffmpeg-sys-next = { version = "9.0.1", optional = true, default-features = false, features = ["avcodec", "avformat"] }
 image = { version = "0.25.9", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff"] }
 kamadak-exif = "0.6.1"

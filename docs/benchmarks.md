@@ -100,6 +100,12 @@ same R8 plus GR88 layout the renderer already binds. The helper process RSS is
 separate from the daemon and grows with source resolution; the combined memory
 of both processes still needs a measurement.
 
+The 1080p surface is 1920x1088 while the decoded frame is 1920x1080. The
+metadata must carry the visible frame size, and the daemon must create the luma
+and chroma textures at 1920x1080 and 960x540 so the padding rows are not
+sampled. The 4K surface is 3840x2160, but its luma object spans 2304 rows at
+pitch 3840 and its chroma object starts at offset 8847360 with pitch 4096.
+
 ### Baseline, RGBA upload (2026-10-20)
 
 These rows use the previous software decoder that converted to RGBA on the CPU

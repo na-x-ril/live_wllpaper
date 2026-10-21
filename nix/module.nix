@@ -28,7 +28,8 @@ let
     Restart = "on-failure";
     RestartSec = 2;
     Slice = "session.slice";
-    ConditionEnvironment = "WAYLAND_DISPLAY";
+    # The daemon waits for the display instead of failing, so the service
+    # starts with the session even when the compositor is still coming up.
   }
   // lib.optionalAttrs (environment != [ ]) {
     Environment = lib.concatStringsSep " " environment;
@@ -127,7 +128,7 @@ in
       after = [ "graphical-session.target" ];
       partOf = [ "graphical-session.target" ];
       wantedBy = cfg.systemd.wantedBy;
-      unitConfig = cfg.systemd.unitConfig;
+      unitConfig = lib.mkMerge [ cfg.systemd.unitConfig ];
       serviceConfig = serviceConfig;
     };
   };

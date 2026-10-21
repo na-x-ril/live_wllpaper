@@ -134,17 +134,31 @@ impl PlaylistConfig {
 }
 
 impl Config {
-    /// The configuration file the daemon reads.
-    ///
-    /// `LWP_CONFIG` overrides the default location. A system-wide
-    /// configuration is the reason: a packaged daemon has no way to know
-    /// where a per-user file would be.
     pub fn path() -> PathBuf {
         Self::path_from(std::env::var_os("LWP_CONFIG").map(PathBuf::from))
     }
 
     fn path_from(override_path: Option<PathBuf>) -> PathBuf {
         override_path.unwrap_or_else(|| paths::config_dir().join("config.toml"))
+    }
+
+    /// A cheap hash of the configuration file.
+    ///
+    /// The store remembers the last applied wallpaper, but only while the
+    /// configuration has not changed. A changed configuration wins, so a
+    /// declarative setup, such as a NixOS module, takes effect on the next
+    /// start instead of being hidden by an old assignment.
+    pub fn generation(path: &Path) -> u64 {
+        let Ok(text) = std::fs::read(path) else {
+            return 0;
+        };
+        // FNV-1a, only used to notice that the file changed.
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for byte in text {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        hash
     }
 
     pub fn load(path: &Path) -> Result<Self> {

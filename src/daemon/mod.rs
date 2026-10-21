@@ -74,9 +74,7 @@ pub fn run(_foreground: bool) -> Result<()> {
     std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600))
         .with_context(|| format!("cannot restrict {}", socket_path.display()))?;
 
-    let conn = Connection::connect_to_env().context(
-        "cannot connect to Wayland (is WAYLAND_DISPLAY set, and is the compositor running?)",
-    )?;
+    let conn = connect_wayland()?;
     let (globals, mut event_queue) =
         registry_queue_init::<App>(&conn).context("cannot read the Wayland registry")?;
     let qh = event_queue.handle();
@@ -89,6 +87,7 @@ pub fn run(_foreground: bool) -> Result<()> {
         .context("compositor does not advertise zwlr_layer_shell_v1")?;
 
     let config_path = Config::path();
+    let config_generation = Config::generation(&config_path);
     let config = Config::load(&config_path).unwrap_or_else(|err| {
         tracing::warn!("{err:#}");
         Config::default()
@@ -126,6 +125,7 @@ pub fn run(_foreground: bool) -> Result<()> {
             .and_then(|value| value.parse().ok()),
         frames_drawn: 0,
         draw_errors: 0,
+        config_generation,
     };
     app.apply_settings();
 
@@ -246,6 +246,34 @@ pub fn run(_foreground: bool) -> Result<()> {
 
 use nix::fcntl::{Flock, FlockArg};
 
+/// How long the daemon waits for the Wayland display to appear.
+const WAYLAND_WAIT: Duration = Duration::from_secs(30);
+
+/// Connect to the Wayland display, waiting for the compositor.
+///
+/// A user service starts with the graphical session, and the compositor may
+/// still be coming up. Waiting here keeps the service from failing in a
+/// loop, and it turns a slow login into a slow start instead of a broken
+/// wallpaper.
+fn connect_wayland() -> Result<Connection> {
+    let deadline = Instant::now() + WAYLAND_WAIT;
+    loop {
+        match Connection::connect_to_env() {
+            Ok(conn) => return Ok(conn),
+            Err(err) => {
+                if Instant::now() >= deadline {
+                    return Err(err).context(
+                        "cannot connect to Wayland (is WAYLAND_DISPLAY set, and is the \
+                         compositor running?)",
+                    );
+                }
+                tracing::debug!("waiting for the Wayland display: {err}");
+                std::thread::sleep(Duration::from_millis(250));
+            }
+        }
+    }
+}
+
 struct DaemonLock {
     _lock: Flock<std::fs::File>,
 }
@@ -304,6 +332,8 @@ pub struct App {
     /// device reports the failure here, because a lost device never reaches
     /// the point where the driver reports it.
     draw_errors: u32,
+    /// A hash of the configuration file, to notice that it changed.
+    config_generation: u64,
 }
 
 struct OutputEntry {
@@ -638,34 +668,48 @@ impl App {
             if let Err(err) = self.apply_spec(id, pending.spec, pending.transition, true) {
                 tracing::error!("cannot restore pending wallpaper: {err:#}");
             }
-        } else if let Some(assignment) = self
+            return;
+        }
+
+        // The store remembers the last applied wallpaper, but only while the
+        // configuration has not changed. A changed configuration wins, so a
+        // declarative setup takes effect instead of being hidden by an old
+        // assignment.
+        let store_is_current = self.store.config_generation == self.config_generation;
+        let rule = self
             .outputs
             .get(&id)
-            .and_then(|entry| self.store.get(&entry.name).cloned())
-        {
-            let spec = WallpaperSpec {
-                source: assignment.source,
-                fit: assignment.fit,
-                fps: assignment.fps,
-                once: assignment.once,
-            };
-            if let Err(err) = self.apply_spec(id, spec, self.default_transition, true) {
-                tracing::error!("cannot restore saved wallpaper: {err:#}");
+            .and_then(|entry| self.config.matching_rule(&entry.name).cloned());
+
+        match (rule, store_is_current) {
+            (Some(rule), false) => {
+                let spec = WallpaperSpec {
+                    source: rule.source,
+                    fit: rule.fit.unwrap_or(self.default_fit),
+                    fps: rule.fps.unwrap_or(self.default_fps),
+                    once: rule.once,
+                };
+                let transition = rule.transition.unwrap_or(self.default_transition);
+                if let Err(err) = self.apply_spec(id, spec, transition, true) {
+                    tracing::error!("cannot apply config rule: {err:#}");
+                }
             }
-        } else if let Some(rule) = self
-            .outputs
-            .get(&id)
-            .and_then(|entry| self.config.matching_rule(&entry.name).cloned())
-        {
-            let spec = WallpaperSpec {
-                source: rule.source,
-                fit: rule.fit.unwrap_or(self.default_fit),
-                fps: rule.fps.unwrap_or(self.default_fps),
-                once: rule.once,
-            };
-            let transition = rule.transition.unwrap_or(self.default_transition);
-            if let Err(err) = self.apply_spec(id, spec, transition, true) {
-                tracing::error!("cannot apply config rule: {err:#}");
+            _ => {
+                if let Some(assignment) = self
+                    .outputs
+                    .get(&id)
+                    .and_then(|entry| self.store.get(&entry.name).cloned())
+                {
+                    let spec = WallpaperSpec {
+                        source: assignment.source,
+                        fit: assignment.fit,
+                        fps: assignment.fps,
+                        once: assignment.once,
+                    };
+                    if let Err(err) = self.apply_spec(id, spec, self.default_transition, true) {
+                        tracing::error!("cannot restore saved wallpaper: {err:#}");
+                    }
+                }
             }
         }
 
@@ -785,6 +829,7 @@ impl App {
                 fps: spec.fps,
                 once: spec.once,
             });
+            self.store.config_generation = self.config_generation;
             self.save_store();
         }
 

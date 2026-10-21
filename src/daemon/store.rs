@@ -12,6 +12,10 @@ use crate::util::paths;
 pub struct Store {
     #[serde(default, rename = "assignment")]
     pub assignments: Vec<Assignment>,
+    /// The configuration the assignments belong to. A different configuration
+    /// means the assignments are stale, and the configuration wins.
+    #[serde(default)]
+    pub config_generation: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

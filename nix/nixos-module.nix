@@ -1,14 +1,9 @@
 # NixOS module for the lwp live wallpaper daemon.
 #
-# The configuration file is system-wide, because a system daemon has no way
-# to know where a per-user file would be. The daemon reads it through the
-# LWP_CONFIG environment variable.
-{
-  config,
-  lib,
-  pkgs,
-  ...
-}:
+# The configuration file is system-wide, because a system daemon has no way to
+# know where a per-user file would be. The daemon reads it through the
+# LWP_CONFIG environment variable, which the service sets.
+{ config, lib, pkgs, ... }:
 let
   cfg = config.programs.lwp;
 in

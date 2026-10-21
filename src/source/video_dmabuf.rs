@@ -305,7 +305,12 @@ fn unique_socket_path(runtime: &Path) -> PathBuf {
     runtime.join(format!("video-{}-{stamp}.sock", std::process::id()))
 }
 
-fn find_helper() -> Result<PathBuf> {
+/// Find the helper binary.
+///
+/// The lookup order is `LWP_VIDEO_HELPER`, then a sibling of the current
+/// executable, then `PATH`. The sibling case is what the Nix package relies
+/// on: both binaries land in the same `bin` directory.
+pub fn find_helper() -> Result<PathBuf> {
     if let Some(configured) = std::env::var_os("LWP_VIDEO_HELPER") {
         let configured = PathBuf::from(configured);
         if configured.is_file() {

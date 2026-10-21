@@ -57,9 +57,30 @@ The feature needs FFmpeg and libva development files at build time, so the
 default build stays free of both. The daemon looks for the helper next to its
 own executable, on `PATH`, or at `LWP_VIDEO_HELPER`. If the helper is missing
 or fails, the daemon logs the reason and falls back to the `ffmpeg` command
-line, so video keeps working either way. The zero-copy path handles constant
-rate, unrotated sources; everything else uses the `ffmpeg` path, which can
-resample and rotate.
+line, so video keeps working either way. `lwp doctor` reports which path is
+available. The zero-copy path handles constant rate, unrotated sources;
+everything else uses the `ffmpeg` path, which can resample and rotate.
+
+### Nix packages
+
+The flake ships two packages:
+
+| Package | Video path | Dependencies |
+|---|---|---|
+| `nix build .#default` | `ffmpeg` command line | no FFmpeg or libva |
+| `nix build .#lwp-dmabuf` | zero-copy dmabuf | FFmpeg and libva |
+
+Both install `lwp` into `bin`. The zero-copy package also installs
+`lwp-video-helper` next to it, which is where the daemon looks first.
+
+```bash
+nix build .#lwp-dmabuf
+./result/bin/lwp doctor
+```
+
+The zero-copy path needs a VA-API driver at runtime. On Mesa that is the
+`radeonsi`, `i965` or `iris` driver, and the `LIBVA_DRIVER_NAME` environment
+variable can select it.
 
 ## Usage
 
@@ -124,7 +145,9 @@ src/
   source/            still, animated, video, fit math
   util/              dimension rules, paths, logging, exit codes
   wayland/           registry/global probing
-flake.nix            dev shell + package
+  video_helper.rs    VA-API helper, only with the video-dmabuf feature
+  video_protocol.rs  wire format shared with the helper
+flake.nix            dev shell + packages
 docs/benchmarks.md   measured CPU, RSS, and idle cost
 ```
 

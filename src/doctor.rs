@@ -81,6 +81,8 @@ struct VideoSection {
     available: bool,
     vaapi: bool,
     render_node: bool,
+    /// Path of the zero-copy helper, when the build has it and it was found.
+    dmabuf_helper: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -238,6 +240,22 @@ fn probe_video() -> VideoSection {
         render_node: has_render_node(),
         ffmpeg,
         ffprobe,
+        dmabuf_helper: dmabuf_helper(),
+    }
+}
+
+/// The zero-copy helper, when this build has the feature and the binary was
+/// found. Its absence only means the `ffmpeg` command line is used.
+fn dmabuf_helper() -> Option<String> {
+    #[cfg(feature = "video-dmabuf")]
+    {
+        crate::source::video_dmabuf::find_helper()
+            .ok()
+            .map(|path| path.display().to_string())
+    }
+    #[cfg(not(feature = "video-dmabuf"))]
+    {
+        None
     }
 }
 
@@ -404,6 +422,13 @@ fn print_human(report: &Report) {
             "  {:<9}ffmpeg and ffprobe are required for video wallpapers",
             "note"
         );
+    }
+    match &report.video.dmabuf_helper {
+        Some(path) => println!("  {:<9}zero-copy helper: {path}", "ok"),
+        None => println!(
+            "  {:<9}zero-copy helper not found, video uses the ffmpeg command line",
+            "note"
+        ),
     }
     println!();
 

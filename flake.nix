@@ -39,9 +39,9 @@
           # path. The run path of the binary cannot carry them, because the
           # fixup drops every directory that no linked library needs.
           runtimeDependencies = [
-            wayland
-            vulkan-loader
-            libGL
+            pkgs.wayland
+            pkgs.vulkan-loader
+            pkgs.libGL
           ];
           doCheck = true;
           meta = {
@@ -83,9 +83,9 @@
           # path. The run path of the binary cannot carry them, because the
           # fixup drops every directory that no linked library needs.
           runtimeDependencies = [
-            wayland
-            vulkan-loader
-            libGL
+            pkgs.wayland
+            pkgs.vulkan-loader
+            pkgs.libGL
           ];
           # bindgen calls libclang directly, so it does not receive the glibc
           # include path that the Nix cc wrapper adds to NIX_CFLAGS_COMPILE.

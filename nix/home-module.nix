@@ -16,5 +16,9 @@ in
 
   config = lib.mkIf cfg.enable {
     xdg.configFile."lwp/config.toml".source = cfg.configFile;
+
+    # The daemon is controlled through the CLI, so enabling the service
+    # installs the matching package as well.
+    home.packages = [ cfg.package ];
   };
 }

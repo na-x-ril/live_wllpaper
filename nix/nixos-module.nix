@@ -14,5 +14,9 @@ in
     programs.lwp.configPath = "/etc/lwp/config.toml";
 
     environment.etc."lwp/config.toml".source = cfg.configFile;
+
+    # The daemon is controlled through the CLI, so enabling the service
+    # installs the matching package as well.
+    environment.systemPackages = [ cfg.package ];
   };
 }

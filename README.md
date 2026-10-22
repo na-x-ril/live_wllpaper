@@ -143,10 +143,12 @@ lwp resume
 lwp outputs --json
 ```
 
-Video is decoded at up to 1920x1080 by default and scaled on the GPU. Both
-backends send NV12 frames over the pipe, so the daemon uploads 1.5 bytes per
-pixel and the shader does the YUV to RGB conversion. Raise the decode budget in
-the config when the output is 4K and the CPU or GPU can afford it:
+Video is decoded at up to 1920x1080 by default on the `ffmpeg` backend and
+scaled on the GPU. That budget does not apply to the zero-copy dmabuf helper,
+which always decodes at the source resolution. The `ffmpeg` backend sends NV12
+frames over a pipe, so the daemon uploads 1.5 bytes per pixel and the shader
+does the YUV to RGB conversion. Raise the decode budget in the config when the
+output is 4K and the CPU or GPU can afford it:
 ```toml
 [daemon]
 video_max_width = 1920
@@ -158,6 +160,46 @@ video_threads = 2
 video_hwaccel = "auto"
 ```
 
+The zero-copy path has its own resource controls:
+```toml
+[daemon]
+# Stop decoding while the compositor reports the layer as hidden. The last
+# frame stays on screen and the timer retries once per second.
+pause_on_occlusion = true
+occlusion_retry_ms = 1000
+
+# Reuse the Vulkan texture for a VAAPI surface that the decoder recycles.
+# Saves a little CPU per frame and costs one texture per cached surface,
+# about 3 MiB per entry at 1080p and 12 MiB at 4K. Default is off.
+video_texture_cache = false
+video_texture_cache_size = 6
+
+# Attempt to cap the VAAPI surface pool. Zero keeps the decoder default.
+# A codec needs its reference frames, so a value below the decoded picture
+# buffer does not reduce total GPU memory; it can move allocations between
+# VRAM and GTT instead. Leave this at zero unless you are measuring.
+video_pool_size = 0
+```
+
+The daemon uses `wgpu::MemoryHints::MemoryUsage`, which keeps the Vulkan
+allocator footprint small. On the reference laptop this cut the daemon's VRAM
+from 234 MiB to 54 MiB for a 1080p source.
+
+Two larger changes were considered and are not implemented:
+
+- **Decoder in process.** It would remove the helper, the socket, and the
+  descriptor passing, but the helper only costs about 2.3% of a core and links
+  FFmpeg and libva into a separate process that can crash without taking the
+  daemon down. The default package also stays free of those libraries. The
+  saving does not justify the coupling and the larger failure surface.
+- **Direct scanout.** Attaching the decoded NV12 dmabuf to the layer surface
+  through `zwp_linux_dmabuf_v1` could let the compositor scan it out without
+  the Vulkan pass. It only works when the compositor supports the format and
+  modifier on a plane, and it needs a fallback for fit, scale, and fade. The
+  measured graphics cost is only 3.7% of the engine, so the feature is a larger
+  risk than the saving it targets.
+
+
 `lwp doctor` reports whether the installed ffmpeg advertises VA-API and whether
 a `/dev/dri/renderD*` node exists. Hardware decode still depends on the codec
 and driver: an unsupported profile falls back to software in `auto` mode.
@@ -165,7 +207,9 @@ and driver: an unsupported profile falls back to software in `auto` mode.
 The daemon watches the session lock through logind. A locked session stops the
 decoding, drops the timer, and leaves the last frame on screen, so a locked
 laptop burns no CPU. Unlocking resumes the playback where it stopped. The
-machine going to sleep does the same.
+machine going to sleep does the same. A hidden layer, for example under a
+fullscreen game, is handled the same way when `pause_on_occlusion` is enabled:
+the timer retries once per second instead of decoding every frame.
 
 If the GPU device is lost, the daemon rebuilds it, the surfaces, and the
 wallpaper, and the playback continues.

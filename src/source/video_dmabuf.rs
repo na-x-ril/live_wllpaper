@@ -39,6 +39,7 @@ const HELPER_CONNECT_TIMEOUT_MS: u16 = 5_000;
 /// the luma and chroma textures.
 pub struct DmabufFrame {
     pub id: u64,
+    pub surface: u32,
     pub width: u32,
     pub height: u32,
     pub surface_width: u32,
@@ -115,6 +116,8 @@ impl DmabufVideo {
             .arg(path)
             .arg("--socket")
             .arg(&socket_path)
+            .arg("--pool")
+            .arg(options.pool.to_string())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::inherit());
@@ -232,6 +235,7 @@ impl DmabufVideo {
                 }
                 self.pending = Some(DmabufFrame {
                     id: meta.id,
+                    surface: meta.surface,
                     width: meta.width,
                     height: meta.height,
                     surface_width: meta.surface_width,

@@ -61,6 +61,9 @@ struct Args {
     /// Serve frames to the daemon over this Unix socket instead of probing.
     #[arg(long)]
     socket: Option<PathBuf>,
+    /// VAAPI surface pool size. Zero keeps the decoder default.
+    #[arg(long, default_value_t = 0)]
+    pool: u32,
     /// Stop at the end of the stream instead of looping.
     #[arg(long)]
     once: bool,
@@ -78,7 +81,7 @@ fn main() -> Result<()> {
 
 fn probe(args: &Args) -> Result<()> {
     let started = Instant::now();
-    let mut decoder = Decoder::open(&args.path, args.device.as_deref())?;
+    let mut decoder = Decoder::open(&args.path, args.device.as_deref(), args.pool)?;
     println!(
         "decoder: {}x{} stream={}",
         decoder.width, decoder.height, decoder.stream_index
@@ -119,7 +122,7 @@ fn serve(args: &Args, socket_path: &Path) -> Result<()> {
     let socket = protocol::connect(socket_path)?;
     let fd = socket.as_raw_fd();
 
-    let mut decoder = match Decoder::open(&args.path, args.device.as_deref()) {
+    let mut decoder = match Decoder::open(&args.path, args.device.as_deref(), args.pool) {
         Ok(decoder) => decoder,
         Err(err) => {
             let _ = protocol::send_message(
@@ -378,6 +381,7 @@ fn descriptor_meta(
 
     protocol::FrameMeta {
         id,
+        surface: decoded.surface,
         width: decoded.width,
         height: decoded.height,
         surface_width: descriptor.width,
@@ -407,7 +411,7 @@ struct Decoder {
 }
 
 impl Decoder {
-    fn open(path: &Path, device: Option<&str>) -> Result<Self> {
+    fn open(path: &Path, device: Option<&str>, pool: u32) -> Result<Self> {
         let path = CString::new(path.as_os_str().as_encoded_bytes())
             .with_context(|| format!("video path contains a NUL byte: {}", path.display()))?;
         let device = device
@@ -498,6 +502,47 @@ impl Decoder {
             bail!("VA-API device creation returned an empty context");
         }
         decoder.hw_device = hw_device;
+
+        // An explicit initial pool bounds how many surfaces the decoder starts
+        // with. The decoder still needs its reference frames, so a value below
+        // the decoded picture buffer may only move allocations between VRAM
+        // and GTT or stall the decoder. Zero keeps the decoder default.
+        if pool > 0 {
+            let mut frames_ref = unsafe { ffi::av_hwframe_ctx_alloc(hw_device) };
+            if frames_ref.is_null() {
+                bail!("cannot allocate the VA-API frame pool");
+            }
+            let frames = unsafe { (*frames_ref).data as *mut ffi::AVHWFramesContext };
+            if frames.is_null() {
+                unsafe { ffi::av_buffer_unref(&mut frames_ref) };
+                bail!("the VA-API frame pool has no context");
+            }
+            let width = unsafe { (*codec_context).width };
+            let height = unsafe { (*codec_context).height };
+            unsafe {
+                (*frames).format = ffi::AVPixelFormat::AV_PIX_FMT_VAAPI;
+                (*frames).sw_format = ffi::AVPixelFormat::AV_PIX_FMT_NV12;
+                (*frames).width = width;
+                (*frames).height = height;
+                (*frames).initial_pool_size = pool as i32;
+            }
+            let ret = unsafe { ffi::av_hwframe_ctx_init(frames_ref) };
+            if ret < 0 {
+                unsafe { ffi::av_buffer_unref(&mut frames_ref) };
+                bail!(
+                    "cannot initialize the VA-API frame pool: {}",
+                    ffmpeg_error(ret)
+                );
+            }
+            let actual = unsafe { (*frames).initial_pool_size };
+            eprintln!("VA-API frame pool: {actual} surfaces");
+            let frames_ref_for_codec = unsafe { ffi::av_buffer_ref(frames_ref) };
+            unsafe { ffi::av_buffer_unref(&mut frames_ref) };
+            if frames_ref_for_codec.is_null() {
+                bail!("cannot reference the VA-API frame pool");
+            }
+            unsafe { (*codec_context).hw_frames_ctx = frames_ref_for_codec };
+        }
 
         let hw_ref = unsafe { ffi::av_buffer_ref(hw_device) };
         if hw_ref.is_null() {

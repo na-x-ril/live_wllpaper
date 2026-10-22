@@ -246,6 +246,53 @@ bytes per pixel instead of 4, and the daemon's share drops from about 20% to
 | dmabuf `--once` | playback stops at EOF, the last frame stays on screen, and the helper is reaped with the source |
 | VFR guard | a 40.2 fps average with a 60 fps real rate is refused by the helper path and stays on `ffmpeg` |
 
+## Resource controls (2026-10-22)
+
+The zero-copy path gained four controls: an occluded-output pause, a Vulkan
+allocator hint, an optional imported-texture cache, and an optional VAAPI pool
+cap. The source for these runs is the 1080p30 transcode of the 4K clip:
+1920x1080, 30 fps, 1.9 Mbps, 14.2 s, 3.4 MB.
+
+All rows use the release build with `video-dmabuf`, a 15 s window, and the same
+NixOS session. VRAM and GTT come from `drm-memory-*` in the client fdinfo;
+system VRAM comes from `mem_info_vram_used`.
+
+| Build | Daemon VRAM | Helper VRAM | System VRAM | Daemon CPU | Helper CPU | Combined CPU |
+|---|---:|---:|---:|---:|---:|---:|
+| `MemoryHints::Performance`, cache off | 234.0 MiB | 51.1 MiB | 879.7 MiB | 3.98% | 2.39% | 6.29% |
+| `MemoryHints::MemoryUsage`, cache off | 54.0 MiB | 51.1 MiB | 708.2 MiB | 4.24% | 2.25% | 6.61% |
+| `MemoryHints::MemoryUsage`, cache on, 6 entries | 72.9 MiB | 51.1 MiB | 708.3 MiB | 4.18% | 2.72% | 6.99% |
+
+`MemoryHints::MemoryUsage` is the largest win: it cuts the daemon's Vulkan
+allocation from 234 MiB to 54 MiB and system VRAM by about 171 MiB, with no
+measurable CPU regression. The texture cache saves import work but costs about
+19 MiB at 1080p (one texture pair per cached surface), so it stays off by
+default. The cache limit defaults to six entries; each entry is about 3 MiB at
+1080p and 12 MiB at 4K.
+
+The VAAPI pool cap was tested at 4K. The decoder's reference frames dominate,
+so the cap does not reduce total memory:
+
+| 4K pool | Helper VRAM | Helper GTT | Total |
+|---|---:|---:|---:|
+| decoder default | 173.5 MiB | 12.3 MiB | 185.8 MiB |
+| 6 surfaces | 87.9 MiB | 103.6 MiB | 191.5 MiB |
+
+The smaller pool moved allocations from VRAM to GTT instead of freeing them,
+so `video_pool_size` defaults to zero (decoder default). The frames in flight
+cap dropped from eight to four, which still covers the one-frame renderer.
+
+Occlusion was exercised with `LWP_FAULT_OCCLUDED=5`, which reports five draws
+as hidden before letting the compositor answer normally:
+
+| State | cgroup CPU | Log |
+|---|---:|---|
+| forced occluded | 0.03% | `occluded, pausing decode` |
+| after the retry | 8.05% | `visible again, playback resumes` |
+
+The timer retries once per second while hidden, so the hidden wallpaper still
+costs one wakeup per second instead of 30 decodes per second.
+
 ## Interpretation
 
 - The idle rule holds: a static, paused, or finished wallpaper causes zero
@@ -299,5 +346,7 @@ bytes per pixel instead of 4, and the daemon's share drops from about 20% to
 - The helper protocol allocates a small JSON message and the metadata vectors
   per frame. This is far below the pixel cost, but the plan's "no per-frame
   allocation" rule is not met on the dmabuf path.
-- GPU utilization and package power were not measured; `radeontop` or `turbostat`
-  runs should be added when those budgets become part of a milestone.
+- GPU engine time comes from `drm-engine-gfx` and `drm-engine-dec` in the
+  client fdinfo. The amdgpu `power1_input` value is whole-GPU and moves with
+  the compositor and browser, so the resource-control rows above do not use it
+  for attribution.

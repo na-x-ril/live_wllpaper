@@ -42,8 +42,8 @@ pub const MAX_PLANES: usize = 4;
 ///
 /// The daemon releases a frame when its render slot is replaced and the GPU
 /// has finished the work that sampled it. In practice two frames are in
-/// flight; the spare room absorbs a slow GPU.
-pub const MAX_IN_FLIGHT: usize = 8;
+/// flight; four still absorbs a slow GPU while keeping the surface pool small.
+pub const MAX_IN_FLIGHT: usize = 4;
 
 /// Largest metadata message accepted from the helper.
 const MAX_MESSAGE: usize = 16 * 1024;
@@ -73,6 +73,9 @@ pub struct LayerMeta {
 #[derive(Debug, Clone, Serialize, serde::Deserialize)]
 pub struct FrameMeta {
     pub id: u64,
+    /// VAAPI surface that backs this frame. The helper recycles a fixed pool,
+    /// so the daemon can cache the imported textures by this id.
+    pub surface: u32,
     /// Visible width of the decoded frame. It can be smaller than the allocated
     /// surface because VAAPI pads 1080p to 1088 rows.
     pub width: u32,
@@ -116,6 +119,9 @@ impl FrameMeta {
     /// Validate metadata received with `fds`. The fd vector is consumed or
     /// closed by the caller after this check.
     pub fn validate(&self, fds: &[OwnedFd]) -> Result<()> {
+        if self.surface == 0 {
+            bail!("dmabuf frame has no VAAPI surface id");
+        }
         if self.width == 0 || self.height == 0 {
             bail!("dmabuf frame has empty visible dimensions");
         }
@@ -256,6 +262,7 @@ mod tests {
     fn rejects_a_frame_with_missing_fds() {
         let meta = FrameMeta {
             id: 1,
+            surface: 7,
             width: 1920,
             height: 1080,
             surface_width: 1920,
@@ -280,6 +287,7 @@ mod tests {
     fn rejects_an_odd_visible_size() {
         let meta = FrameMeta {
             id: 1,
+            surface: 7,
             width: 1919,
             height: 1080,
             surface_width: 1920,

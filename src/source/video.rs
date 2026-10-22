@@ -51,6 +51,10 @@ pub struct VideoOptions {
     /// Ignored unless the `video-dmabuf` feature is compiled in.
     #[cfg_attr(not(feature = "video-dmabuf"), allow(dead_code))]
     pub dmabuf: bool,
+    /// VAAPI surface pool size for the dmabuf helper. Zero keeps the decoder
+    /// default.
+    #[cfg_attr(not(feature = "video-dmabuf"), allow(dead_code))]
+    pub pool: u32,
 }
 
 impl Default for VideoOptions {
@@ -63,6 +67,7 @@ impl Default for VideoOptions {
             threads: 2,
             hwaccel: HwAccel::Auto,
             dmabuf: false,
+            pool: 0,
         }
     }
 }

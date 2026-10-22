@@ -38,6 +38,26 @@ fn default_video_hwaccel() -> HwAccel {
     HwAccel::Auto
 }
 
+fn default_pause_on_occlusion() -> bool {
+    true
+}
+
+fn default_occlusion_retry_ms() -> u64 {
+    1000
+}
+
+fn default_video_pool_size() -> u32 {
+    0
+}
+
+fn default_video_texture_cache() -> bool {
+    false
+}
+
+fn default_video_texture_cache_size() -> usize {
+    6
+}
+
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct Config {
     #[serde(default)]
@@ -72,6 +92,27 @@ pub struct DaemonSettings {
     /// requires hardware decode, and `software` skips hardware decode.
     #[serde(default = "default_video_hwaccel")]
     pub video_hwaccel: HwAccel,
+    /// Pause decoding while the compositor reports the wallpaper as hidden.
+    /// The last frame stays on screen and the timer retries slowly.
+    #[serde(default = "default_pause_on_occlusion")]
+    pub pause_on_occlusion: bool,
+    /// How long to wait before retrying a hidden output, in milliseconds.
+    #[serde(default = "default_occlusion_retry_ms")]
+    pub occlusion_retry_ms: u64,
+    /// VAAPI surface pool size for the zero-copy helper. Zero keeps the
+    /// decoder default. A small pool saves GPU memory at the cost of decode
+    /// stalls if it is smaller than the frames in flight.
+    #[serde(default = "default_video_pool_size")]
+    pub video_pool_size: u32,
+    /// Reuse imported dmabuf textures when the helper recycles a VAAPI
+    /// surface. This avoids a Vulkan import and a texture allocation for
+    /// every frame.
+    #[serde(default = "default_video_texture_cache")]
+    pub video_texture_cache: bool,
+    /// How many imported VAAPI surfaces to keep when the cache is enabled.
+    /// Each entry costs one luma and one chroma texture.
+    #[serde(default = "default_video_texture_cache_size")]
+    pub video_texture_cache_size: usize,
 }
 
 fn default_fit() -> Fit {
@@ -93,6 +134,11 @@ impl Default for DaemonSettings {
             video_max_height: default_video_max_height(),
             video_threads: default_video_threads(),
             video_hwaccel: default_video_hwaccel(),
+            pause_on_occlusion: default_pause_on_occlusion(),
+            occlusion_retry_ms: default_occlusion_retry_ms(),
+            video_pool_size: default_video_pool_size(),
+            video_texture_cache: default_video_texture_cache(),
+            video_texture_cache_size: default_video_texture_cache_size(),
         }
     }
 }
@@ -253,6 +299,32 @@ mod tests {
         assert_eq!(settings.video_max_height, 1080);
         assert_eq!(settings.video_threads, 2);
         assert_eq!(settings.video_hwaccel, HwAccel::Auto);
+        assert!(settings.pause_on_occlusion);
+        assert_eq!(settings.occlusion_retry_ms, 1000);
+        assert_eq!(settings.video_pool_size, 0);
+        assert!(!settings.video_texture_cache);
+        assert_eq!(settings.video_texture_cache_size, 6);
+    }
+
+    #[test]
+    fn parses_the_resource_settings() {
+        let config: Config = toml::from_str(
+            r#"
+            [daemon]
+            pause_on_occlusion = false
+            occlusion_retry_ms = 250
+            video_pool_size = 0
+            video_texture_cache = false
+            video_texture_cache_size = 3
+            "#,
+        )
+        .unwrap();
+
+        assert!(!config.daemon.pause_on_occlusion);
+        assert_eq!(config.daemon.occlusion_retry_ms, 250);
+        assert_eq!(config.daemon.video_pool_size, 0);
+        assert!(!config.daemon.video_texture_cache);
+        assert_eq!(config.daemon.video_texture_cache_size, 3);
     }
 
     #[test]

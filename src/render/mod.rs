@@ -9,6 +9,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(feature = "video-dmabuf")]
+use std::collections::HashMap;
+
+#[cfg(feature = "video-dmabuf")]
 use anyhow::anyhow;
 use anyhow::{Context, Result, bail};
 use bytemuck::{Pod, Zeroable};
@@ -202,7 +205,7 @@ impl Gpu {
             required_features,
             required_limits: wgpu::Limits::default(),
             experimental_features: wgpu::ExperimentalFeatures::disabled(),
-            memory_hints: wgpu::MemoryHints::Performance,
+            memory_hints: wgpu::MemoryHints::MemoryUsage,
             trace: wgpu::Trace::Off,
         }))
         .context("cannot create GPU device")?;
@@ -512,6 +515,8 @@ impl Gpu {
             dmabuf_a: None,
             #[cfg(feature = "video-dmabuf")]
             dmabuf_b: None,
+            #[cfg(feature = "video-dmabuf")]
+            dmabuf_cache: HashMap::new(),
             params,
             bind_group,
         })
@@ -690,6 +695,8 @@ pub struct OutputSurface {
     dmabuf_a: Option<DmabufSlot>,
     #[cfg(feature = "video-dmabuf")]
     dmabuf_b: Option<DmabufSlot>,
+    #[cfg(feature = "video-dmabuf")]
+    dmabuf_cache: HashMap<u32, CachedDmabuf>,
     params: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
 }
@@ -700,10 +707,33 @@ struct DmabufSlot {
     release: std::sync::mpsc::Sender<u64>,
 }
 
+/// One imported VAAPI surface, kept so the next frame that reuses the same
+/// surface does not need another Vulkan import, texture allocation, or view.
+#[cfg(feature = "video-dmabuf")]
+struct CachedDmabuf {
+    width: u32,
+    height: u32,
+    luma: wgpu::Texture,
+    chroma: wgpu::Texture,
+    luma_view: wgpu::TextureView,
+    chroma_view: wgpu::TextureView,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Slot {
     A,
     B,
+}
+
+/// Result of one present attempt. The daemon uses this to tell a hidden output
+/// from a busy one: a hidden wallpaper can stop decoding entirely, while a
+/// busy or out-of-date surface retries shortly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DrawOutcome {
+    Presented,
+    Occluded,
+    Timeout,
+    Outdated,
 }
 
 impl OutputSurface {
@@ -743,23 +773,77 @@ impl OutputSurface {
 
     /// Install an imported dmabuf frame as the current image. The previous
     /// dmabuf frame is released only after all work submitted so far is done.
+    ///
+    /// The helper recycles a fixed VAAPI surface pool, so several frames share
+    /// the same surface id. With `cache_limit` above zero, the imported
+    /// textures are kept per surface and reused instead of importing the same
+    /// dmabuf again for every frame. The limit is the number of surfaces kept.
     #[cfg(feature = "video-dmabuf")]
-    pub fn set_current_dmabuf(&mut self, gpu: &Gpu, frame: DmabufFrame, fit: Fit) -> Result<()> {
-        let (luma, chroma) = match gpu.import_dmabuf(&frame) {
-            Ok(textures) => textures,
-            Err(err) => {
-                // The frame never reached a texture slot. Release it now so the
-                // helper does not exhaust its in-flight surface budget.
-                let _ = frame.release.send(frame.id);
-                return Err(err);
+    pub fn set_current_dmabuf(
+        &mut self,
+        gpu: &Gpu,
+        frame: DmabufFrame,
+        fit: Fit,
+        cache_limit: usize,
+    ) -> Result<()> {
+        let key = frame.surface;
+        let cached = if cache_limit > 0 {
+            self.dmabuf_cache
+                .get(&key)
+                .filter(|entry| entry.width == frame.width && entry.height == frame.height)
+                .map(|entry| {
+                    (
+                        entry.luma.clone(),
+                        entry.chroma.clone(),
+                        entry.luma_view.clone(),
+                        entry.chroma_view.clone(),
+                    )
+                })
+        } else {
+            None
+        };
+
+        let (luma, chroma, luma_view, chroma_view) = match cached {
+            Some((luma, chroma, luma_view, chroma_view)) => (luma, chroma, luma_view, chroma_view),
+            None => {
+                let (luma, chroma) = match gpu.import_dmabuf(&frame) {
+                    Ok(textures) => textures,
+                    Err(err) => {
+                        // The frame never reached a texture slot. Release it now so the
+                        // helper does not exhaust its in-flight surface budget.
+                        let _ = frame.release.send(frame.id);
+                        return Err(err);
+                    }
+                };
+                let luma_view = luma.create_view(&Default::default());
+                let chroma_view = chroma.create_view(&Default::default());
+                if cache_limit > 0 {
+                    if self.dmabuf_cache.len() >= cache_limit {
+                        if let Some(oldest) = self.dmabuf_cache.keys().next().copied() {
+                            self.dmabuf_cache.remove(&oldest);
+                        }
+                    }
+                    self.dmabuf_cache.insert(
+                        key,
+                        CachedDmabuf {
+                            width: frame.width,
+                            height: frame.height,
+                            luma: luma.clone(),
+                            chroma: chroma.clone(),
+                            luma_view: luma_view.clone(),
+                            chroma_view: chroma_view.clone(),
+                        },
+                    );
+                }
+                (luma, chroma, luma_view, chroma_view)
             }
         };
 
         self.release_dmabuf(gpu, Slot::A);
         self.texture_a = luma;
         self.chroma_a = chroma;
-        self.view_a = self.texture_a.create_view(&Default::default());
-        self.chroma_view_a = self.chroma_a.create_view(&Default::default());
+        self.view_a = luma_view;
+        self.chroma_view_a = chroma_view;
         self.size_a = (frame.width.max(1), frame.height.max(1));
         self.format_a = PixelFormat::Nv12;
         self.fit_a = fit;
@@ -769,6 +853,15 @@ impl OutputSurface {
         });
         self.rebuild_bind_group(gpu);
         Ok(())
+    }
+
+    /// Drop the imported textures cached for the current dmabuf source.
+    ///
+    /// The cache is keyed by VAAPI surface id, and a new helper starts its own
+    /// pool, so a new source must not reuse the old ids.
+    pub fn clear_dmabuf_cache(&mut self) {
+        #[cfg(feature = "video-dmabuf")]
+        self.dmabuf_cache.clear();
     }
 
     /// Schedule a release for a dmabuf slot after the GPU finishes all work
@@ -873,7 +966,7 @@ impl OutputSurface {
         self.rebuild_bind_group(gpu);
     }
 
-    pub fn draw(&mut self, gpu: &Gpu, mix_amount: f32) -> Result<bool> {
+    pub fn draw(&mut self, gpu: &Gpu, mix_amount: f32) -> Result<DrawOutcome> {
         let params = Params::new(
             Layer {
                 fit: self.fit_a,
@@ -894,12 +987,15 @@ impl OutputSurface {
         let frame = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame) => frame,
             wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
-            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
-                return Ok(false);
+            wgpu::CurrentSurfaceTexture::Timeout => {
+                return Ok(DrawOutcome::Timeout);
+            }
+            wgpu::CurrentSurfaceTexture::Occluded => {
+                return Ok(DrawOutcome::Occluded);
             }
             wgpu::CurrentSurfaceTexture::Outdated => {
                 self.surface.configure(&gpu.device, &self.config);
-                return Ok(false);
+                return Ok(DrawOutcome::Outdated);
             }
             wgpu::CurrentSurfaceTexture::Lost => {
                 bail!("swapchain lost; surface must be recreated");
@@ -941,7 +1037,7 @@ impl OutputSurface {
 
         gpu.queue.submit(Some(encoder.finish()));
         gpu.queue.present(frame);
-        Ok(true)
+        Ok(DrawOutcome::Presented)
     }
 
     fn upload(

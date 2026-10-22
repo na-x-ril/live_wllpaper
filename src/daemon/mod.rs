@@ -38,7 +38,7 @@ use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1::{
 
 use crate::cli::{Fit, Transition};
 use crate::ipc::{self, Envelope, Request, Response};
-use crate::render::{Gpu, OutputSurface};
+use crate::render::{DrawOutcome, Gpu, OutputSurface};
 use crate::source::video::{HwAccel, VideoOptions};
 use crate::source::{FrameData, Source, WallpaperSpec};
 use crate::util::paths;
@@ -116,11 +116,19 @@ pub fn run(_foreground: bool) -> Result<()> {
         video_max_height: 1080,
         video_threads: 2,
         video_hwaccel: HwAccel::Auto,
+        pause_on_occlusion: true,
+        occlusion_retry_ms: 1000,
+        video_pool_size: 0,
+        video_texture_cache: false,
+        video_texture_cache_size: 6,
         playlists: HashMap::new(),
         started: Instant::now(),
         socket: socket_path.display().to_string(),
         session: SessionState::default(),
         fault_device_loss: std::env::var("LWP_FAULT_DEVICE_LOSS")
+            .ok()
+            .and_then(|value| value.parse().ok()),
+        fault_occluded: std::env::var("LWP_FAULT_OCCLUDED")
             .ok()
             .and_then(|value| value.parse().ok()),
         frames_drawn: 0,
@@ -317,6 +325,11 @@ pub struct App {
     video_max_height: u32,
     video_threads: u32,
     video_hwaccel: HwAccel,
+    pause_on_occlusion: bool,
+    occlusion_retry_ms: u64,
+    video_pool_size: u32,
+    video_texture_cache: bool,
+    video_texture_cache_size: usize,
     playlists: HashMap<String, PlaylistState>,
     started: Instant,
     socket: String,
@@ -326,6 +339,8 @@ pub struct App {
     /// The frame after which the GPU device is destroyed on purpose. This
     /// exists to test the recovery path.
     fault_device_loss: Option<u32>,
+    /// The number of draws to report as occluded, to exercise the pause path.
+    fault_occluded: Option<u32>,
     /// The number of frames drawn since the daemon started.
     frames_drawn: u32,
     /// The number of consecutive frames that could not be drawn. A broken
@@ -368,6 +383,9 @@ struct Wallpaper {
     fit: Fit,
     once: bool,
     playing: bool,
+    /// The compositor reported the surface as hidden. Decoding is paused and
+    /// the timer retries slowly until it is visible again.
+    occluded: bool,
     needs_redraw: bool,
     redraw_attempts: u32,
     frame_delay: Duration,
@@ -407,6 +425,11 @@ impl App {
         self.video_max_height = self.config.daemon.video_max_height.max(2);
         self.video_threads = self.config.daemon.video_threads.max(1);
         self.video_hwaccel = self.config.daemon.video_hwaccel;
+        self.pause_on_occlusion = self.config.daemon.pause_on_occlusion;
+        self.occlusion_retry_ms = self.config.daemon.occlusion_retry_ms.max(50);
+        self.video_pool_size = self.config.daemon.video_pool_size.min(64);
+        self.video_texture_cache = self.config.daemon.video_texture_cache;
+        self.video_texture_cache_size = self.config.daemon.video_texture_cache_size.min(64);
         self.playlists = self
             .config
             .playlists
@@ -754,6 +777,12 @@ impl App {
         let max_height = self.video_max_height;
         let threads = self.video_threads;
         let hwaccel = self.video_hwaccel;
+        let pool = self.video_pool_size;
+        let cache_limit = if self.video_texture_cache {
+            self.video_texture_cache_size
+        } else {
+            0
+        };
         let options = |dmabuf: bool| VideoOptions {
             max_width,
             max_height,
@@ -762,6 +791,7 @@ impl App {
             threads,
             hwaccel,
             dmabuf,
+            pool,
         };
         let mut source = Source::open(&spec.source, options(dmabuf))?;
         let dmabuf_source = source.is_dmabuf();
@@ -774,6 +804,9 @@ impl App {
             return Ok(());
         };
         let fallback_spec = spec.clone();
+        // A new source starts a new helper and its own VAAPI surface ids, so
+        // imported textures cached for the previous source must not be reused.
+        surface.clear_dmabuf_cache();
 
         // A dmabuf source cannot be crossfaded: the incoming image would have
         // to be a second imported surface, and the fade would keep the first
@@ -787,7 +820,7 @@ impl App {
         if fade {
             surface.set_next(gpu, source.current(), spec.fit);
         } else {
-            if let Err(err) = apply_source_frame(&mut source, surface, gpu, spec.fit) {
+            if let Err(err) = apply_source_frame(&mut source, surface, gpu, spec.fit, cache_limit) {
                 if !dmabuf_source {
                     return Err(err);
                 }
@@ -798,7 +831,8 @@ impl App {
                     spec.source.display()
                 );
                 source = Source::open(&spec.source, options(false))?;
-                apply_source_frame(&mut source, surface, gpu, spec.fit)?;
+                surface.clear_dmabuf_cache();
+                apply_source_frame(&mut source, surface, gpu, spec.fit, cache_limit)?;
             }
             surface.set_next(gpu, source.current(), spec.fit);
         }
@@ -811,6 +845,7 @@ impl App {
             fit: spec.fit,
             once: spec.once,
             playing: true,
+            occluded: false,
             needs_redraw: true,
             redraw_attempts: 0,
             frame_delay: delay,
@@ -919,6 +954,13 @@ impl App {
         let Some(gpu) = self.gpu.as_ref() else {
             return;
         };
+        let cache_limit = if self.video_texture_cache {
+            self.video_texture_cache_size
+        } else {
+            0
+        };
+        let pause_on_occlusion = self.pause_on_occlusion;
+        let occlusion_retry = Duration::from_millis(self.occlusion_retry_ms);
         let Some(entry) = self.outputs.get_mut(&id) else {
             return;
         };
@@ -944,6 +986,11 @@ impl App {
                     mix = 0.0;
                     wallpaper.next_at = now + wallpaper.frame_delay;
                 }
+            } else if wallpaper.occluded {
+                // The surface was hidden on the last attempt. Do not advance
+                // the decoder; just redraw the frame already in the slot to
+                // ask the compositor whether the output is visible again.
+                draw = true;
             } else if wallpaper.source.is_animated()
                 && wallpaper.playing
                 && !self.session.paused()
@@ -952,7 +999,13 @@ impl App {
                 match wallpaper.source.advance() {
                     Ok(true) => {
                         let fit = wallpaper.fit;
-                        match apply_source_frame(&mut wallpaper.source, surface, gpu, fit) {
+                        match apply_source_frame(
+                            &mut wallpaper.source,
+                            surface,
+                            gpu,
+                            fit,
+                            cache_limit,
+                        ) {
                             Ok(()) => {
                                 wallpaper.schedule_next(now);
                                 draw = true;
@@ -977,7 +1030,13 @@ impl App {
                             }
                         } else {
                             let fit = wallpaper.fit;
-                            match apply_source_frame(&mut wallpaper.source, surface, gpu, fit) {
+                            match apply_source_frame(
+                                &mut wallpaper.source,
+                                surface,
+                                gpu,
+                                fit,
+                                cache_limit,
+                            ) {
                                 Ok(()) => {
                                     wallpaper.next_at = now + wallpaper.frame_delay;
                                     draw = true;
@@ -1012,29 +1071,58 @@ impl App {
 
             if draw {
                 tracing::trace!("present output {id} mix={mix}");
-                let presented = match surface.draw(gpu, mix) {
-                    Ok(presented) => {
-                        self.draw_errors = 0;
-                        presented
+                let forced_occlusion = match self.fault_occluded.as_mut() {
+                    Some(remaining) if *remaining > 0 => {
+                        *remaining -= 1;
+                        true
                     }
-                    Err(err) => {
-                        tracing::warn!("draw failed on output {id}: {err:#}");
-                        self.draw_errors += 1;
-                        false
+                    _ => false,
+                };
+                let outcome = if forced_occlusion {
+                    Some(DrawOutcome::Occluded)
+                } else {
+                    match surface.draw(gpu, mix) {
+                        Ok(outcome) => {
+                            self.draw_errors = 0;
+                            Some(outcome)
+                        }
+                        Err(err) => {
+                            tracing::warn!("draw failed on output {id}: {err:#}");
+                            self.draw_errors += 1;
+                            None
+                        }
                     }
                 };
-                if presented {
-                    wallpaper.redraw_attempts = 0;
-                } else {
-                    // Retry shortly instead of leaving the output blank, but
-                    // stop after a few attempts. A permanently occluded or
-                    // out-of-date surface must not turn into a poll loop.
-                    wallpaper.redraw_attempts = wallpaper.redraw_attempts.saturating_add(1);
-                    if wallpaper.redraw_attempts < MAX_REDRAW_ATTEMPTS {
-                        wallpaper.needs_redraw = true;
-                    } else if wallpaper.needs_redraw {
+                match outcome {
+                    Some(DrawOutcome::Presented) => {
+                        if wallpaper.occluded {
+                            wallpaper.occluded = false;
+                            wallpaper.next_at = now + wallpaper.frame_delay;
+                            tracing::debug!("output {id}: visible again, playback resumes");
+                        }
+                        wallpaper.redraw_attempts = 0;
+                    }
+                    Some(DrawOutcome::Occluded) if pause_on_occlusion => {
+                        if !wallpaper.occluded {
+                            tracing::debug!("output {id}: occluded, pausing decode");
+                        }
+                        wallpaper.occluded = true;
                         wallpaper.needs_redraw = false;
-                        tracing::debug!("output {id}: deferring redraws until the next frame");
+                        wallpaper.redraw_attempts = 0;
+                        wallpaper.next_at = now + occlusion_retry;
+                    }
+                    Some(DrawOutcome::Occluded | DrawOutcome::Timeout | DrawOutcome::Outdated)
+                    | None => {
+                        // Retry shortly instead of leaving the output blank, but
+                        // stop after a few attempts. A busy or out-of-date
+                        // surface must not turn into a poll loop.
+                        wallpaper.redraw_attempts = wallpaper.redraw_attempts.saturating_add(1);
+                        if wallpaper.redraw_attempts < MAX_REDRAW_ATTEMPTS {
+                            wallpaper.needs_redraw = true;
+                        } else if wallpaper.needs_redraw {
+                            wallpaper.needs_redraw = false;
+                            tracing::debug!("output {id}: deferring redraws until the next frame");
+                        }
                     }
                 }
             }
@@ -1617,11 +1705,13 @@ fn apply_source_frame(
     surface: &mut OutputSurface,
     gpu: &Gpu,
     fit: Fit,
+    cache_limit: usize,
 ) -> Result<()> {
     #[cfg(feature = "video-dmabuf")]
     if let Some(frame) = source.take_dmabuf_frame() {
-        return surface.set_current_dmabuf(gpu, frame, fit);
+        return surface.set_current_dmabuf(gpu, frame, fit, cache_limit);
     }
+    let _ = cache_limit;
     surface.set_current(gpu, source.current(), fit);
     Ok(())
 }

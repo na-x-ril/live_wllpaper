@@ -129,6 +129,9 @@ in
       partOf = [ "graphical-session.target" ];
       wantedBy = cfg.systemd.wantedBy;
       unitConfig = lib.mkMerge [ cfg.systemd.unitConfig ];
+      # The user unit starts with a minimal PATH, so the ffmpeg and ffprobe
+      # binaries that video wallpapers call would not be found without this.
+      path = [ pkgs.ffmpeg ];
       serviceConfig = serviceConfig;
     };
   };

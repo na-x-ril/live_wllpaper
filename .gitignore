@@ -11,3 +11,6 @@
 
 # Direnv
 /.direnv/
+/target
+.envrc
+.direnv

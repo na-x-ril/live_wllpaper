@@ -1,0 +1,13 @@
+{
+  "lsp": {
+    "rust-analyzer": {
+      "binary": {
+        "path": "bash",
+        "arguments": [
+          "-c",
+          "command -v direnv >/dev/null 2>&1 && direnv status | grep -q 'Found .envrc' && exec direnv exec . rust-analyzer || exec rust-analyzer"
+        ]
+      }
+    }
+  }
+}

@@ -118,9 +118,13 @@
             libva
             mesa
             dbus
+            dbus.dev
             llvmPackages.libclang
             clang
           ];
+
+          RUST_SRC_PATH = pkgs.rust.packages.stable.rustPlatform.rustLibSrc;
+
           LIBCLANG_PATH = "${pkgs.llvmPackages.libclang.lib}/lib";
           # bindgen calls libclang directly, so it does not receive the glibc
           # include path that the Nix cc wrapper adds to NIX_CFLAGS_COMPILE.

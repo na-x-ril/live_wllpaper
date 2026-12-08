@@ -46,8 +46,11 @@ jobs:
           sudo apt-get install -y libavcodec-dev libavformat-dev libavutil-dev libclang-dev libdbus-1-dev
       - name: Locate libclang for bindgen
         run: |
-          libclang="$(find /usr/lib -name 'libclang.so*' -type f 2>/dev/null | sort | head -1)"
+          # libclang.so is normally a symlink, so do not filter with -type f.
+          libclang="$(find /usr/lib -name 'libclang.so*' 2>/dev/null | sort | head -1)"
+          test -n "$libclang" || { echo "::error::libclang not found"; exit 1; }
           echo "LIBCLANG_PATH=$(dirname "$libclang")" >> "$GITHUB_ENV"
+          echo "LIBCLANG_PATH=$(dirname "$libclang")"
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test --all-targets

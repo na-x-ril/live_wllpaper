@@ -43,7 +43,7 @@ jobs:
         # session lock over D-Bus, which needs the libdbus headers.
         run: |
           sudo apt-get update
-          sudo apt-get install -y libavcodec-dev libavformat-dev libavutil-dev libclang-dev libdbus-1-dev
+          sudo apt-get install -y libavcodec-dev libavformat-dev libavutil-dev libclang-dev libdbus-1-dev libva-dev
       - name: Locate libclang for bindgen
         run: |
           # libclang.so is normally a symlink, so do not filter with -type f.
